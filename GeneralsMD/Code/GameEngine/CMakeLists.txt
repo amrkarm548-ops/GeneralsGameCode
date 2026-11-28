@@ -1144,6 +1144,7 @@ target_include_directories(z_gameengine PRIVATE
 target_link_libraries(z_gameengine PRIVATE
     corei_gameengine_private
     zi_always
+    ws2_32 # Winsock 2 for the non-blocking BridgeServer listener
 )
 
 target_link_libraries(z_gameengine PUBLIC

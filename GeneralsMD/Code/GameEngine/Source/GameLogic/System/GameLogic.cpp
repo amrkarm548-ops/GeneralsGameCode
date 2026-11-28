@@ -99,6 +99,7 @@
 #include "GameLogic/ScriptConditions.h"
 #include "GameLogic/ScriptEngine.h"
 #include "GameLogic/SidesList.h"
+#include "GameLogic/System/Bridge/BridgeServer.h"
 #include "GameLogic/VictoryConditions.h"
 #include "GameLogic/Weapon.h"
 #include "GameLogic/GhostObject.h"
@@ -3694,6 +3695,16 @@ extern __int64 Total_Load_3D_Assets;
 // ------------------------------------------------------------------------------------------------
 void GameLogic::update()
 {
+	// The bridge is created on first update and pumped once per frame; it is
+	// non-blocking, so it never stalls the game loop.
+	if (!TheBridgeServer)
+	{
+		BridgeServer::createBridgeServer();
+		TheBridgeServer->init();
+	}
+	if (TheBridgeServer)
+		TheBridgeServer->update();
+
 	USE_PERF_TIMER(GameLogic_update)
 	PROFILER_SECTION_COLOR(0x4CAF50);
 
