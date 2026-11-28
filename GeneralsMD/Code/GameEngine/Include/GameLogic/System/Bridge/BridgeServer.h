@@ -6,6 +6,16 @@
 // winsock2.h, which conflicts with the v1.1 header the engine already uses.
 #include <winsock.h>
 
+// Work limits for the bridge. They live at namespace scope rather than nested
+// in the class so that the Client struct below can size its buffer without
+// tripping the older compilers this project still builds with.
+enum BridgeLimits
+{
+    BRIDGE_MAX_CLIENTS   = 4,     // concurrent clients we will hold
+    BRIDGE_REQUEST_LIMIT = 1024,  // max bytes of a request we accumulate
+    BRIDGE_READ_CHUNK    = 256    // bytes read from one socket per frame
+};
+
 // A small, non-blocking loopback TCP listener that exposes basic game state as
 // JSON to external tools. It runs inside the game frame (no threads), so every
 // socket call is non-blocking and update() never waits on the network.
@@ -22,15 +32,6 @@ public:
     static void createBridgeServer();
 
 private:
-    // Bound the work any single frame may do so a misbehaving client cannot
-    // stall the game loop.
-    enum
-    {
-        BRIDGE_MAX_CLIENTS   = 4,     // concurrent clients we will hold
-        BRIDGE_REQUEST_LIMIT = 1024,  // max bytes of a request we accumulate
-        BRIDGE_READ_CHUNK    = 256    // bytes read from one socket per frame
-    };
-
     struct Client
     {
         SOCKET socket;

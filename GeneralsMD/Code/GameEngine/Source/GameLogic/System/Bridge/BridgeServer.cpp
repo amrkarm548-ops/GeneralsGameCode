@@ -130,7 +130,11 @@ void BridgeServer::update()
     FD_ZERO(&readSet);
     FD_SET(m_listenSocket, &readSet);
 
-    for (int i = 0; i < BRIDGE_MAX_CLIENTS; ++i)
+    // Hoisted loop counter: the older compilers this project builds with leak
+    // a for-loop's int into the enclosing scope, so two loops in one function
+    // must not both declare it.
+    int i;
+    for (i = 0; i < BRIDGE_MAX_CLIENTS; ++i)
     {
         if (m_clients[i].socket != INVALID_SOCKET)
             FD_SET(m_clients[i].socket, &readSet);
@@ -148,7 +152,7 @@ void BridgeServer::update()
     if (FD_ISSET(m_listenSocket, &readSet))
         acceptClients();
 
-    for (int i = 0; i < BRIDGE_MAX_CLIENTS; ++i)
+    for (i = 0; i < BRIDGE_MAX_CLIENTS; ++i)
     {
         SOCKET socket = m_clients[i].socket;
         if (socket != INVALID_SOCKET && FD_ISSET(socket, &readSet))
