@@ -2,16 +2,20 @@
 
 #include "GameLogic/System/Bridge/BridgeServer.h"
 
+#include "Common/BuildAssistant.h"
 #include "Common/Energy.h"
 #include "Common/MessageStream.h"
 #include "Common/Player.h"
 #include "Common/PlayerList.h"
+#include "Common/Team.h"
 #include "Common/ThingFactory.h"
 #include "Common/ThingTemplate.h"
+#include "GameLogic/Damage.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Module/BodyModule.h"
 #include "GameLogic/Module/ProductionUpdate.h"
 #include "GameLogic/Object.h"
+#include "GameLogic/PartitionManager.h"
 #include "GameLogic/TerrainLogic.h"
 
 #include <map>
@@ -76,6 +80,209 @@ namespace
             }
         }
         dst[i] = 0;
+    }
+
+    // Upper bound on how many objects one radius action (heal/destroy/own) may
+    // touch in a single request.
+    enum { BRIDGE_MAX_TARGETS = 256 };
+
+    // Name of a LegalBuildCode, so a caller gets the engine's own reason rather
+    // than a guess. The enum order is BuildAssistant.h:86-96.
+    const char *legalBuildCodeName(LegalBuildCode code)
+    {
+        switch (code)
+        {
+        case LBC_OK:                     return "LBC_OK";
+        case LBC_RESTRICTED_TERRAIN:     return "LBC_RESTRICTED_TERRAIN";
+        case LBC_NOT_FLAT_ENOUGH:        return "LBC_NOT_FLAT_ENOUGH";
+        case LBC_OBJECTS_IN_THE_WAY:     return "LBC_OBJECTS_IN_THE_WAY";
+        case LBC_NO_CLEAR_PATH:          return "LBC_NO_CLEAR_PATH";
+        case LBC_SHROUD:                 return "LBC_SHROUD";
+        case LBC_TOO_CLOSE_TO_SUPPLIES:  return "LBC_TOO_CLOSE_TO_SUPPLIES";
+        case LBC_GENERIC_FAILURE:        return "LBC_GENERIC_FAILURE";
+        default:                         return "LBC_GENERIC_FAILURE";
+        }
+    }
+
+    // Name of a CanMakeType. The enum order is BuildAssistant.h:72-81.
+    const char *canMakeTypeName(CanMakeType cmt)
+    {
+        switch (cmt)
+        {
+        case CANMAKE_OK:                    return "CANMAKE_OK";
+        case CANMAKE_NO_PREREQ:             return "CANMAKE_NO_PREREQ";
+        case CANMAKE_NO_MONEY:              return "CANMAKE_NO_MONEY";
+        case CANMAKE_FACTORY_IS_DISABLED:   return "CANMAKE_FACTORY_IS_DISABLED";
+        case CANMAKE_QUEUE_FULL:            return "CANMAKE_QUEUE_FULL";
+        case CANMAKE_PARKING_PLACES_FULL:   return "CANMAKE_PARKING_PLACES_FULL";
+        case CANMAKE_MAXED_OUT_FOR_PLAYER:  return "CANMAKE_MAXED_OUT_FOR_PLAYER";
+        default:                            return "CANMAKE_NO_PREREQ";
+        }
+    }
+
+    // The flag set the game's own placement UI passes to isLocationLegalToBuild
+    // -- copied from PlaceEventTranslator.cpp:230-236.
+    const UnsignedInt BRIDGE_BUILD_FLAGS =
+        BuildAssistant::USE_QUICK_PATHFIND |
+        BuildAssistant::TERRAIN_RESTRICTIONS |
+        BuildAssistant::CLEAR_PATH |
+        BuildAssistant::NO_OBJECT_OVERLAP |
+        BuildAssistant::SHROUD_REVEALED |
+        BuildAssistant::IGNORE_STEALTHED |
+        BuildAssistant::FAIL_STEALTHED_WITHOUT_FEEDBACK;
+
+    // Fill targets[] with the ids a heal/destroy/own request should act on.
+    // Without a radius, that is the caller's listed ids (already filtered to the
+    // issuing player's). With a radius, that is every object of the issuing
+    // player within that distance (2D) of the first listed id's position.
+    int collectOwnedTargets(Int playerIndex, const ObjectID *listed, int listedCount,
+        Bool useRadius, Real radius, ObjectID *targets, int maxTargets)
+    {
+        int count = 0;
+        int i;
+
+        if (!useRadius)
+        {
+            for (i = 0; i < listedCount && count < maxTargets; ++i)
+                targets[count++] = listed[i];
+            return count;
+        }
+
+        if (TheGameLogic == nullptr || listedCount <= 0)
+            return 0;
+
+        Object *center = TheGameLogic->findObjectByID(listed[0]);
+        if (center == nullptr)
+            return 0;
+
+        const Coord3D *centerPos = center->getPosition();
+        const Real radiusSq = radius * radius;
+
+        Object *obj = TheGameLogic->getFirstObject();
+        while (obj != nullptr && count < maxTargets)
+        {
+            Object *next = obj->getNextObject();
+            Player *owner = obj->getControllingPlayer();
+            if (owner != nullptr && owner->getPlayerIndex() == playerIndex)
+            {
+                const Coord3D *pos = obj->getPosition();
+                if (pos != nullptr)
+                {
+                    Real dx = pos->x - centerPos->x;
+                    Real dy = pos->y - centerPos->y;
+                    if (dx * dx + dy * dy <= radiusSq)
+                        targets[count++] = obj->getID();
+                }
+            }
+            obj = next;
+        }
+
+        return count;
+    }
+
+    // ---- build-spot scanning ------------------------------------------------
+    // Upper bound on the candidate points one k=scan / k=bestspot request may
+    // evaluate. This bounds both the work per frame and the reply size.
+    enum { BRIDGE_SCAN_MAX = 400 };
+
+    // One examined candidate point and the engine's verdict for it.
+    struct BridgeScanHit
+    {
+        float x;
+        float y;
+        int   code;    // LegalBuildCode
+        int   shroud;  // CellShroudStatus, or -1 when unknown
+    };
+
+    // Name of a CellShroudStatus (GameCommon.h:156): clear/fogged/shrouded.
+    const char *cellShroudName(int status)
+    {
+        switch (status)
+        {
+        case CELLSHROUD_CLEAR:    return "clear";
+        case CELLSHROUD_FOGGED:   return "fogged";
+        case CELLSHROUD_SHROUDED: return "shrouded";
+        default:                  return "unknown";
+        }
+    }
+
+    // Walk a square grid clipped to the circle (centerX,centerY,radius) at the
+    // given step, and for every candidate ask the engine's own build-legality
+    // check (the same call and flags the placement UI uses). Points that are
+    // LBC_OK go to legalHits, the rest to illegalHits; each carries the cell's
+    // shroud status for the observed player. Returns how many candidates were
+    // evaluated (always <= maxPoints).
+    int scanBuildCircle(Object *builder, Player *player, const ThingTemplate *tpl,
+        Real centerX, Real centerY, Real radius, Real step,
+        BridgeScanHit *legalHits, int &legalCount,
+        BridgeScanHit *illegalHits, int &illegalCount,
+        int maxPoints)
+    {
+        legalCount = 0;
+        illegalCount = 0;
+
+        if (TheBuildAssistant == nullptr || builder == nullptr || tpl == nullptr || step <= 0.0f)
+            return 0;
+
+        const Real radiusSq = radius * radius;
+        const Int playerIndex = (player != nullptr) ? player->getPlayerIndex() : -1;
+
+        int evaluated = 0;
+        Real dx;
+        for (dx = -radius; dx <= radius && evaluated < maxPoints; dx += step)
+        {
+            Real dy;
+            for (dy = -radius; dy <= radius && evaluated < maxPoints; dy += step)
+            {
+                // Only points inside the circle are candidates.
+                if (dx * dx + dy * dy > radiusSq)
+                    continue;
+
+                Coord3D pos;
+                pos.x = centerX + dx;
+                pos.y = centerY + dy;
+                pos.z = 0;
+
+                LegalBuildCode code = TheBuildAssistant->isLocationLegalToBuild(&pos, tpl, 0.0f,
+                    BRIDGE_BUILD_FLAGS, builder, player);
+                ++evaluated;
+
+                // Cell shroud for the observed player (the "revealed area" view).
+                int shroud = -1;
+                if (ThePartitionManager != nullptr && playerIndex >= 0)
+                {
+                    Int cellX = 0;
+                    Int cellY = 0;
+                    ThePartitionManager->worldToCell(pos.x, pos.y, &cellX, &cellY);
+                    shroud = (int)ThePartitionManager->getShroudStatusForPlayer(playerIndex, cellX, cellY);
+                }
+
+                if (code == LBC_OK)
+                {
+                    if (legalCount < maxPoints)
+                    {
+                        legalHits[legalCount].x = pos.x;
+                        legalHits[legalCount].y = pos.y;
+                        legalHits[legalCount].code = (int)code;
+                        legalHits[legalCount].shroud = shroud;
+                        ++legalCount;
+                    }
+                }
+                else
+                {
+                    if (illegalCount < maxPoints)
+                    {
+                        illegalHits[illegalCount].x = pos.x;
+                        illegalHits[illegalCount].y = pos.y;
+                        illegalHits[illegalCount].code = (int)code;
+                        illegalHits[illegalCount].shroud = shroud;
+                        ++illegalCount;
+                    }
+                }
+            }
+        }
+
+        return evaluated;
     }
 
     // Health as a 0..1 ratio. getMaxHealth() can be zero for a few effect
@@ -240,6 +447,8 @@ namespace
         float x;
         float y;
         char  type[48];
+        int   by;             // attacker ObjectID at snapshot time, or -1
+        char  byType[48];     // attacker template name, empty when unknown
     };
 
     typedef std::map<unsigned int, PrevEntry> SnapshotMap;
@@ -417,6 +626,7 @@ BridgeServer::BridgeServer()
 
     m_stateCache[0] = 0;
     m_eventsBuffer[0] = 0;
+    m_orderBuffer[0] = 0;
     memset(m_events, 0, sizeof(m_events));
 }
 
@@ -706,9 +916,11 @@ void BridgeServer::respond(int index)
     queryLength = extractQuery(client.buffer, "GET /order", 10, &query);
     if (queryLength >= 0)
     {
-        char body[256];
-        handleOrder(query, queryLength, body, sizeof(body));
-        sendResponse(client.socket, "200 OK", body, (int)strlen(body));
+        // A k=scan reply can be large, so the body is assembled in a member
+        // buffer rather than on the stack.
+        m_orderBuffer[0] = 0;
+        handleOrder(query, queryLength, m_orderBuffer, (int)sizeof(m_orderBuffer));
+        sendResponse(client.socket, "200 OK", m_orderBuffer, (int)strlen(m_orderBuffer));
         return;
     }
 
@@ -851,6 +1063,29 @@ void BridgeServer::refreshCache()
             entry.y = (pos != nullptr) ? pos->y : 0.0f;
             const ThingTemplate *tpl = obj->getTemplate();
             sanitizeName((tpl != nullptr) ? tpl->getName().str() : "", entry.type, (int)sizeof(entry.type));
+
+            // The real attacker is readable (BodyModule.h:170 / ActiveBody.h:89).
+            // -1 only when the source id is zero (INVALID_ID) or the attacker is
+            // no longer in the world; byType is filled only when it still is.
+            entry.by = -1;
+            entry.byType[0] = 0;
+            BodyModuleInterface *body = obj->getBodyModule();
+            if (body != nullptr)
+            {
+                const DamageInfo *damageInfo = body->getLastDamageInfo();
+                if (damageInfo != nullptr && damageInfo->in.m_sourceID != INVALID_ID)
+                {
+                    entry.by = (int)damageInfo->in.m_sourceID;
+                    Object *attacker = TheGameLogic->findObjectByID(damageInfo->in.m_sourceID);
+                    if (attacker != nullptr)
+                    {
+                        const ThingTemplate *attackerTpl = attacker->getTemplate();
+                        sanitizeName((attackerTpl != nullptr) ? attackerTpl->getName().str() : "",
+                            entry.byType, (int)sizeof(entry.byType));
+                    }
+                }
+            }
+
             current[(unsigned int)obj->getID()] = entry;
         }
 
@@ -868,12 +1103,14 @@ void BridgeServer::refreshCache()
             if (prev == s_prevSnapshot.end())
             {
                 pushEvent(BRIDGE_EVENT_CREATED, (int)it->first,
-                    it->second.x, it->second.y, it->second.hp, it->second.type, -1, frame);
+                    it->second.x, it->second.y, it->second.hp, it->second.type,
+                    it->second.by, it->second.byType, frame);
             }
             else if (it->second.hp < prev->second.hp)
             {
                 pushEvent(BRIDGE_EVENT_DAMAGED, (int)it->first,
-                    it->second.x, it->second.y, it->second.hp, it->second.type, -1, frame);
+                    it->second.x, it->second.y, it->second.hp, it->second.type,
+                    it->second.by, it->second.byType, frame);
             }
         }
 
@@ -883,7 +1120,8 @@ void BridgeServer::refreshCache()
             if (current.find(it->first) == current.end())
             {
                 pushEvent(BRIDGE_EVENT_DESTROYED, (int)it->first,
-                    it->second.x, it->second.y, it->second.hp, it->second.type, -1, frame);
+                    it->second.x, it->second.y, it->second.hp, it->second.type,
+                    it->second.by, it->second.byType, frame);
             }
         }
     }
@@ -892,7 +1130,7 @@ void BridgeServer::refreshCache()
     s_prevFrame = frame;
 }
 
-void BridgeServer::pushEvent(int kind, int id, float x, float y, float hp, const char *type, int by, unsigned int tick)
+void BridgeServer::pushEvent(int kind, int id, float x, float y, float hp, const char *type, int by, const char *byType, unsigned int tick)
 {
     BridgeEvent &event = m_events[m_eventWrite];
 
@@ -905,6 +1143,7 @@ void BridgeServer::pushEvent(int kind, int id, float x, float y, float hp, const
     event.hp = hp;
     event.by = by;
     sanitizeName(type, event.type, (int)sizeof(event.type));
+    sanitizeName(byType, event.byType, (int)sizeof(event.byType));
 
     m_eventWrite = (m_eventWrite + 1) % BRIDGE_EVENT_CAPACITY;
     if (m_eventCount < BRIDGE_EVENT_CAPACITY)
@@ -1107,9 +1346,15 @@ void BridgeServer::buildEventsJson(const char *query, int queryLength, char *out
             kindText = "destroyed";
 
         appendFormat(out, outSize, length,
-            "%s{\"seq\":%u,\"t\":%u,\"kind\":\"%s\",\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"by\":%d}",
+            "%s{\"seq\":%u,\"t\":%u,\"kind\":\"%s\",\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"by\":%d",
             (emitted > 0) ? "," : "", event.seq, event.tick, kindText, event.id, event.type,
             (double)event.x, (double)event.y, (double)event.hp, event.by);
+
+        // byType is present only when the attacker object was still findable.
+        if (event.byType[0] != 0)
+            appendFormat(out, outSize, length, ",\"byType\":\"%s\"", event.byType);
+
+        appendFormat(out, outSize, length, "}");
         ++emitted;
     }
 
@@ -1152,13 +1397,10 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
     // The command messages carry no object list of their own: the logic applies
     // MSG_DO_MOVETO / MSG_DO_ATTACK_OBJECT to the issuing player's *current
     // selection*. So the requested ids are resolved here (live objects owned by
-    // that player only) and become a leading MSG_CREATE_SELECTED_GROUP.
+    // that player only) and become a leading MSG_CREATE_SELECTED_GROUP. The list
+    // is left empty for the kinds that carry no unit list (spawn).
     char idsValue[BRIDGE_ORDER_VALUE];
-    if (!queryGetValue(query, queryLength, "ids", idsValue, sizeof(idsValue)) || idsValue[0] == 0)
-    {
-        snprintf(out, outSize, "{\"ok\":false,\"error\":\"no units\"}");
-        return;
-    }
+    queryGetValue(query, queryLength, "ids", idsValue, sizeof(idsValue));
 
     ObjectID accepted[BRIDGE_MAX_ORDER_IDS];
     int acceptedCount = 0;
@@ -1191,17 +1433,397 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
         cursor = comma + 1;
     }
 
-    if (acceptedCount <= 0)
-    {
-        snprintf(out, outSize, "{\"ok\":false,\"error\":\"no units\"}");
-        return;
-    }
-
     // ---- order kind ------------------------------------------------------
     char kindValue[BRIDGE_ORDER_VALUE];
     if (!queryGetValue(query, queryLength, "k", kindValue, sizeof(kindValue)))
     {
         snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad order\"}");
+        return;
+    }
+
+    // ---- direct-power endpoints (no command list) ------------------------
+    // These act on the logic directly (single-player only, like every MSG_DO_*
+    // path here) and reply from the logic, never from a stale cached value.
+
+    if (strcmp(kindValue, "canbuild") == 0)
+    {
+        // Read-only: is this spot legal, and can this builder make this template?
+        if (acceptedCount != 1)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"canbuild needs one builder id\"}");
+            return;
+        }
+
+        char templateValue[BRIDGE_ORDER_VALUE];
+        if (TheThingFactory == nullptr ||
+            !queryGetValue(query, queryLength, "tt", templateValue, sizeof(templateValue)) ||
+            templateValue[0] == 0)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        const ThingTemplate *tpl = TheThingFactory->findTemplate(AsciiString(templateValue));
+        if (tpl == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        Real canX = 0;
+        Real canY = 0;
+        if (!queryGetValue(query, queryLength, "x", value, sizeof(value)) || !parseRealValue(value, canX) ||
+            !queryGetValue(query, queryLength, "y", value, sizeof(value)) || !parseRealValue(value, canY))
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad coords\"}");
+            return;
+        }
+
+        Real canAngle = 0.0f;
+        if (queryGetValue(query, queryLength, "a", value, sizeof(value)) && !parseRealValue(value, canAngle))
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad angle\"}");
+            return;
+        }
+
+        Object *builder = TheGameLogic->findObjectByID(accepted[0]);
+        if (builder == nullptr || TheBuildAssistant == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"unsupported\"}");
+            return;
+        }
+
+        Coord3D pos;
+        pos.x = canX;
+        pos.y = canY;
+        pos.z = 0;
+
+        LegalBuildCode lbc = TheBuildAssistant->isLocationLegalToBuild(&pos, tpl, canAngle, BRIDGE_BUILD_FLAGS, builder, player);
+        CanMakeType cmt = TheBuildAssistant->canMakeUnit(builder, tpl);
+
+        snprintf(out, outSize, "{\"ok\":true,\"legal\":%s,\"code\":\"%s\",\"canMake\":\"%s\"}",
+            (lbc == LBC_OK) ? "true" : "false", legalBuildCodeName(lbc), canMakeTypeName(cmt));
+        return;
+    }
+
+    if (strcmp(kindValue, "scan") == 0 || strcmp(kindValue, "bestspot") == 0)
+    {
+        const Bool bestOnly = (strcmp(kindValue, "bestspot") == 0);
+
+        // Read-only: walk a grid of candidate spots and let the engine decide.
+        if (acceptedCount != 1)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"scan needs one builder id\"}");
+            return;
+        }
+
+        char templateValue[BRIDGE_ORDER_VALUE];
+        if (TheThingFactory == nullptr ||
+            !queryGetValue(query, queryLength, "tt", templateValue, sizeof(templateValue)) ||
+            templateValue[0] == 0)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        const ThingTemplate *tpl = TheThingFactory->findTemplate(AsciiString(templateValue));
+        if (tpl == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        Real centerX = 0;
+        Real centerY = 0;
+        if (!queryGetValue(query, queryLength, "x", value, sizeof(value)) || !parseRealValue(value, centerX) ||
+            !queryGetValue(query, queryLength, "y", value, sizeof(value)) || !parseRealValue(value, centerY))
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad coords\"}");
+            return;
+        }
+
+        Real scanRadius = 0;
+        if (!queryGetValue(query, queryLength, "r", value, sizeof(value)) ||
+            !parseRealValue(value, scanRadius) || scanRadius < 0.0f)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad radius\"}");
+            return;
+        }
+
+        // Step: default ~30 world units. It is floored at radius/12 so the grid
+        // stays ~25 cells per axis even if a caller asks for a tiny step, which
+        // keeps the per-frame cost and the reply size bounded.
+        Real step = 30.0f;
+        if (queryGetValue(query, queryLength, "step", value, sizeof(value)) && !parseRealValue(value, step))
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad step\"}");
+            return;
+        }
+        if (step <= 0.0f)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad step\"}");
+            return;
+        }
+        Real minStep = scanRadius / 12.0f;
+        if (minStep < 1.0f)
+            minStep = 1.0f;
+        if (step < minStep)
+            step = minStep;
+        // For a small circle the default 30 would skip over it entirely; never
+        // let the step exceed the radius, so at least the centre lines are sampled.
+        if (scanRadius > 0.0f && step > scanRadius)
+            step = scanRadius;
+
+        Object *builder = TheGameLogic->findObjectByID(accepted[0]);
+        if (builder == nullptr || TheBuildAssistant == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"unsupported\"}");
+            return;
+        }
+
+        BridgeScanHit legalHits[BRIDGE_SCAN_MAX];
+        BridgeScanHit illegalHits[BRIDGE_SCAN_MAX];
+        int legalCount = 0;
+        int illegalCount = 0;
+
+        int evaluated = scanBuildCircle(builder, player, tpl, centerX, centerY, scanRadius, step,
+            legalHits, legalCount, illegalHits, illegalCount, BRIDGE_SCAN_MAX);
+        (void)evaluated;
+
+        if (bestOnly)
+        {
+            // "Best" = the legal spot closest to the requested centre (2D).
+            int bestIndex = -1;
+            Real bestDistSq = 0.0f;
+            int i;
+            for (i = 0; i < legalCount; ++i)
+            {
+                Real ddx = legalHits[i].x - centerX;
+                Real ddy = legalHits[i].y - centerY;
+                Real d2 = ddx * ddx + ddy * ddy;
+                if (bestIndex < 0 || d2 < bestDistSq)
+                {
+                    bestIndex = i;
+                    bestDistSq = d2;
+                }
+            }
+
+            if (bestIndex < 0)
+            {
+                snprintf(out, outSize, "{\"ok\":false,\"error\":\"no legal spot\"}");
+                return;
+            }
+
+            snprintf(out, outSize, "{\"ok\":true,\"best\":{\"x\":%.2f,\"y\":%.2f},\"code\":\"LBC_OK\"}",
+                (double)legalHits[bestIndex].x, (double)legalHits[bestIndex].y);
+            return;
+        }
+
+        // Full scan: emit the legal and illegal lists then the counts.
+        int length = 0;
+        appendFormat(out, outSize, length,
+            "{\"ok\":true,\"center\":{\"x\":%.2f,\"y\":%.2f},\"radius\":%.2f,\"step\":%.2f,\"legal\":[",
+            (double)centerX, (double)centerY, (double)scanRadius, (double)step);
+
+        int i;
+        for (i = 0; i < legalCount; ++i)
+        {
+            appendFormat(out, outSize, length, "%s{\"x\":%.2f,\"y\":%.2f,\"shroud\":\"%s\"}",
+                (i > 0) ? "," : "", (double)legalHits[i].x, (double)legalHits[i].y,
+                cellShroudName(legalHits[i].shroud));
+        }
+
+        appendFormat(out, outSize, length, "],\"illegal\":[");
+        for (i = 0; i < illegalCount; ++i)
+        {
+            appendFormat(out, outSize, length, "%s{\"x\":%.2f,\"y\":%.2f,\"code\":\"%s\",\"shroud\":\"%s\"}",
+                (i > 0) ? "," : "", (double)illegalHits[i].x, (double)illegalHits[i].y,
+                legalBuildCodeName((LegalBuildCode)illegalHits[i].code), cellShroudName(illegalHits[i].shroud));
+        }
+
+        appendFormat(out, outSize, length, "],\"counts\":{\"legal\":%d,\"illegal\":%d}}",
+            legalCount, illegalCount);
+        return;
+    }
+
+    if (strcmp(kindValue, "heal") == 0 || strcmp(kindValue, "destroy") == 0 || strcmp(kindValue, "own") == 0)
+    {
+        if (acceptedCount <= 0)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"no units\"}");
+            return;
+        }
+
+        // The radius option widens the action to every object of the issuing
+        // player within that radius of the first id; without it, the listed ids.
+        Real radius = 0.0f;
+        Bool useRadius = FALSE;
+        if (queryGetValue(query, queryLength, "radius", value, sizeof(value)))
+        {
+            if (!parseRealValue(value, radius) || radius < 0.0f)
+            {
+                snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad radius\"}");
+                return;
+            }
+            useRadius = TRUE;
+        }
+
+        ObjectID targets[BRIDGE_MAX_TARGETS];
+        int targetCount = collectOwnedTargets(playerIndex, accepted, acceptedCount, useRadius, radius,
+            targets, BRIDGE_MAX_TARGETS);
+        if (targetCount <= 0)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"no units\"}");
+            return;
+        }
+
+        int affected = 0;
+        int ti;
+
+        if (strcmp(kindValue, "heal") == 0)
+        {
+            for (ti = 0; ti < targetCount; ++ti)
+            {
+                Object *obj = TheGameLogic->findObjectByID(targets[ti]);
+                if (obj != nullptr)
+                {
+                    obj->healCompletely();
+                    ++affected;
+                }
+            }
+            snprintf(out, outSize, "{\"ok\":true,\"healed\":%d}", affected);
+            return;
+        }
+
+        if (strcmp(kindValue, "destroy") == 0)
+        {
+            for (ti = 0; ti < targetCount; ++ti)
+            {
+                Object *obj = TheGameLogic->findObjectByID(targets[ti]);
+                if (obj != nullptr && !obj->isDestroyed())
+                {
+                    obj->kill();
+                    ++affected;
+                }
+            }
+            snprintf(out, outSize, "{\"ok\":true,\"destroyed\":%d}", affected);
+            return;
+        }
+
+        // own: move each object onto the target player's team. Ownership lives in
+        // the team, and Object::setTeam keeps team membership, the partition cell
+        // and the radar entry consistent (Object.cpp:891-988).
+        long toRaw = 0;
+        if (!queryGetValue(query, queryLength, "to", value, sizeof(value)) ||
+            !parseLongValue(value, toRaw) ||
+            toRaw < 0 || toRaw >= (long)ThePlayerList->getPlayerCount())
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad player\"}");
+            return;
+        }
+
+        Player *toPlayer = ThePlayerList->getNthPlayer((Int)toRaw);
+        if (toPlayer == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad player\"}");
+            return;
+        }
+
+        Team *toTeam = toPlayer->getDefaultTeam();
+        if (toTeam == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"unsupported\"}");
+            return;
+        }
+
+        for (ti = 0; ti < targetCount; ++ti)
+        {
+            Object *obj = TheGameLogic->findObjectByID(targets[ti]);
+            if (obj != nullptr)
+            {
+                obj->setTeam(toTeam);
+                ++affected;
+            }
+        }
+        snprintf(out, outSize, "{\"ok\":true,\"owned\":%d}", affected);
+        return;
+    }
+
+    if (strcmp(kindValue, "spawn") == 0)
+    {
+        char templateValue[BRIDGE_ORDER_VALUE];
+        if (TheThingFactory == nullptr ||
+            !queryGetValue(query, queryLength, "tt", templateValue, sizeof(templateValue)) ||
+            templateValue[0] == 0)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        const ThingTemplate *tpl = TheThingFactory->findTemplate(AsciiString(templateValue));
+        if (tpl == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        Real spawnX = 0;
+        Real spawnY = 0;
+        if (!queryGetValue(query, queryLength, "x", value, sizeof(value)) || !parseRealValue(value, spawnX) ||
+            !queryGetValue(query, queryLength, "y", value, sizeof(value)) || !parseRealValue(value, spawnY))
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad coords\"}");
+            return;
+        }
+
+        long ownerRaw = 0;
+        if (!queryGetValue(query, queryLength, "owner", value, sizeof(value)) ||
+            !parseLongValue(value, ownerRaw) ||
+            ownerRaw < 0 || ownerRaw >= (long)ThePlayerList->getPlayerCount())
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad player\"}");
+            return;
+        }
+
+        Player *ownerPlayer = ThePlayerList->getNthPlayer((Int)ownerRaw);
+        if (ownerPlayer == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad player\"}");
+            return;
+        }
+
+        Team *team = ownerPlayer->getDefaultTeam();
+        if (team == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"unsupported\"}");
+            return;
+        }
+
+        Object *obj = TheGameLogic->friend_createObject(tpl, OBJECT_STATUS_MASK_NONE, team);
+        if (obj == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"create failed\"}");
+            return;
+        }
+
+        // Register it with its team (a no-op when the constructor already did)
+        // and place it at the requested spot.
+        obj->setTeam(team);
+        Coord3D pos;
+        pos.x = spawnX;
+        pos.y = spawnY;
+        pos.z = 0;
+        obj->setPosition(&pos);
+
+        snprintf(out, outSize, "{\"ok\":true,\"id\":%d}", (int)obj->getID());
+        return;
+    }
+
+    // The command-message orders below all act on the issuing player's own
+    // current selection, so they need at least one owned, live id.
+    if (acceptedCount <= 0)
+    {
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"no units\"}");
         return;
     }
 
@@ -1330,6 +1952,26 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
         location.x = xValue;
         location.y = yValue;
         location.z = 0;
+
+        // Pre-validate with the engine's own checks (BuildAssistant.h:150 /:183)
+        // so an illegal spot is refused here with the engine's reason instead of
+        // silently doing nothing once the command reaches the logic.
+        Object *builder = TheGameLogic->findObjectByID(accepted[0]);
+        if (builder == nullptr || TheBuildAssistant == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"cannot build\",\"code\":\"LBC_GENERIC_FAILURE\",\"canMake\":\"CANMAKE_NO_PREREQ\"}");
+            return;
+        }
+
+        LegalBuildCode lbc = TheBuildAssistant->isLocationLegalToBuild(&location, tpl, orderAngle, BRIDGE_BUILD_FLAGS, builder, player);
+        CanMakeType cmt = TheBuildAssistant->canMakeUnit(builder, tpl);
+        if (lbc != LBC_OK || cmt != CANMAKE_OK)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"cannot build\",\"code\":\"%s\",\"canMake\":\"%s\"}",
+                legalBuildCodeName(lbc), canMakeTypeName(cmt));
+            return;
+        }
+
         orderTemplateID = (Int)tpl->getTemplateID();
         orderType = GameMessage::MSG_DOZER_CONSTRUCT;
     }

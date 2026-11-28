@@ -22,6 +22,7 @@ enum BridgeLimits
     BRIDGE_EVENT_CAPACITY = 256,         // ring buffer capacity for /events
     BRIDGE_STATE_BYTES    = 512 * 1024,  // cached /state response body
     BRIDGE_EVENTS_BYTES   = 64 * 1024,   // scratch buffer for a /events response body
+    BRIDGE_ORDER_BYTES    = 48 * 1024,   // scratch buffer for a /order response body
     BRIDGE_SEND_BUFFER    = 1024 * 1024  // SO_SNDBUF we ask for, so a large body flushes
 };
 
@@ -45,8 +46,9 @@ struct BridgeEvent
     float        x;           // last known position
     float        y;
     float        hp;          // last known health ratio, 0..1
-    int          by;          // player index of damage source, or -1 when unknown
+    int          by;          // attacker ObjectID, or -1 when unknown
     char         type[48];    // object template name, sanitised to ASCII
+    char         byType[48];  // attacker template name, empty when unknown
 };
 
 // A small, non-blocking loopback TCP listener that exposes basic game state as
@@ -89,7 +91,7 @@ private:
 
     void buildStateJson(char *out, int outSize);
     void buildEventsJson(const char *query, int queryLength, char *out, int outSize);
-    void pushEvent(int kind, int id, float x, float y, float hp, const char *type, int by, unsigned int tick);
+    void pushEvent(int kind, int id, float x, float y, float hp, const char *type, int by, const char *byType, unsigned int tick);
     void handleOrder(const char *query, int queryLength, char *out, int outSize);
 
     bool   m_initialized;
@@ -107,6 +109,10 @@ private:
     // Ring buffer of gameplay events plus the scratch buffer a /events reply is
     // assembled in (kept off the stack: a reply can be tens of kilobytes).
     char        m_eventsBuffer[BRIDGE_EVENTS_BYTES];
+
+    // Scratch buffer a /order reply is assembled in. It is a member (not a stack
+    // local) because a k=scan reply can hold hundreds of points.
+    char        m_orderBuffer[BRIDGE_ORDER_BYTES];
     BridgeEvent m_events[BRIDGE_EVENT_CAPACITY];
     int         m_eventCount;               // live events, <= BRIDGE_EVENT_CAPACITY
     int         m_eventWrite;               // next ring slot to overwrite
