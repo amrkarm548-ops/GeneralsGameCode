@@ -486,6 +486,7 @@ set(GAMEENGINE_SRC
     Include/GameLogic/Scripts.h
 #    Include/GameLogic/SidesList.h
     Include/GameLogic/Squad.h
+    Include/GameLogic/System/Bridge/BridgeServer.h
 #    Include/GameLogic/TerrainLogic.h
     Include/GameLogic/TurretAI.h
     Include/GameLogic/VictoryConditions.h
@@ -1071,6 +1072,7 @@ set(GAMEENGINE_SRC
     Source/GameLogic/ScriptEngine/ScriptEngine.cpp
     Source/GameLogic/ScriptEngine/Scripts.cpp
     Source/GameLogic/ScriptEngine/VictoryConditions.cpp
+    Source/GameLogic/System/Bridge/BridgeServer.cpp
 #    Source/GameLogic/System/CaveSystem.cpp
 #    Source/GameLogic/System/CrateSystem.cpp
 #    Source/GameLogic/System/Damage.cpp
