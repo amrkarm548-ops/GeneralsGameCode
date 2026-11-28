@@ -6,9 +6,11 @@
 #include "Common/MessageStream.h"
 #include "Common/Player.h"
 #include "Common/PlayerList.h"
+#include "Common/ThingFactory.h"
 #include "Common/ThingTemplate.h"
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Module/BodyModule.h"
+#include "GameLogic/Module/ProductionUpdate.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/TerrainLogic.h"
 
@@ -113,6 +115,16 @@ namespace
         Real hp = objectHealthRatio(obj);
         int isBuilding = obj->isKindOf(KINDOF_STRUCTURE) ? 1 : 0;
 
+        // Coarse class for the caller: neutral immobile / always-visible objects
+        // are map scenery (trees, rocks, neutral decorations), any other structure
+        // is a building, everything else is a unit. The existing "b" flag is left
+        // untouched for compatibility.
+        const char *kind = "unit";
+        if ((obj->isKindOf(KINDOF_ALWAYS_VISIBLE) || obj->isKindOf(KINDOF_IMMOBILE)) && obj->isNeutralControlled())
+            kind = "scenery";
+        else if (obj->isKindOf(KINDOF_STRUCTURE))
+            kind = "building";
+
         char typeName[48];
         const ThingTemplate *tpl = obj->getTemplate();
         sanitizeName((tpl != nullptr) ? tpl->getName().str() : "", typeName, (int)sizeof(typeName));
@@ -120,14 +132,14 @@ namespace
         if (withSeen)
         {
             appendFormat(out, outSize, length,
-                "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"seen\":\"%s\"}",
-                (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, seen);
+                "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"k\":\"%s\",\"seen\":\"%s\"}",
+                (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, kind, seen);
         }
         else
         {
             appendFormat(out, outSize, length,
-                "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d}",
-                (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding);
+                "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"k\":\"%s\"}",
+                (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, kind);
         }
     }
 
@@ -234,6 +246,155 @@ namespace
 
     SnapshotMap  s_prevSnapshot;                  // cleared by init() / player change
     unsigned int s_prevFrame = BRIDGE_NO_FRAME;   // frame of the last snapshot
+
+    // ---- "ever seen clear" ledger ------------------------------------------
+    // The engine's per-object fog status cannot be trusted on its own:
+    // OBJECTSHROUD_FOGGED means "seen before, not visible now", but the engine's
+    // own per-player "ever seen" flag is not publicly readable, so a fresh match
+    // wrongly reports hundreds of map objects (trees, SupplyDocks, castles, ...)
+    // as FOGGED even though the observed player never actually saw them -- a
+    // fog-of-war cheat. The bridge therefore keeps its own record of the
+    // (playerIndex, ObjectID) pairs it has itself observed as OBJECTSHROUD_CLEAR
+    // while serving /state for that player. An object may be reported as "fogged"
+    // only when that exact pair is in this ledger; otherwise it is not reported
+    // at all.
+    //
+    // Storage: a fixed open-addressing table (linear probe) plus a FIFO ring of
+    // the same keys. It is bounded (BRIDGE_SEEN_CAPACITY pairs), never allocates
+    // after the first clear, and a lookup is a short probe. The key carries the
+    // player index, so each player keeps its own memory and switching the
+    // observed player cannot corrupt it. The ledger is cleared only when the
+    // match changes, detected by the logic frame going backwards (a reload
+    // restarts the frame counter and reuses object ids, making old pairs stale).
+    enum { BRIDGE_SEEN_SLOTS = 16384, BRIDGE_SEEN_CAPACITY = 8192 };
+    const int BRIDGE_SEEN_EMPTY = -1;
+
+    struct SeenKey
+    {
+        int player;		// player index, or BRIDGE_SEEN_EMPTY when the slot is free
+        int id;			// ObjectID
+    };
+
+    SeenKey s_seenTable[BRIDGE_SEEN_SLOTS];		// open-addressing hash of live pairs
+    SeenKey s_seenOrder[BRIDGE_SEEN_CAPACITY];	// FIFO ring, oldest evicted first
+    int     s_seenOrderCount = 0;
+    int     s_seenOrderWrite = 0;
+    Bool    s_seenReady = FALSE;
+    unsigned int s_seenFrame = BRIDGE_NO_FRAME;
+
+    // Mix (player, id) into a slot index. Only needs a decent avalanche so that
+    // nearby object ids do not land in the same slot.
+    unsigned int seenHash(int player, int id)
+    {
+        unsigned int h = ((unsigned int)player + 1u) * 0x9E3779B1u;
+        h ^= ((unsigned int)id + 1u) * 0x85EBCA6Bu;
+        h ^= h >> 15;
+        return h;
+    }
+
+    // Drop every remembered pair. Called on init and when the match changes.
+    void seenLedgerClear()
+    {
+        int i;
+        for (i = 0; i < BRIDGE_SEEN_SLOTS; ++i)
+            s_seenTable[i].player = BRIDGE_SEEN_EMPTY;
+        s_seenOrderCount = 0;
+        s_seenOrderWrite = 0;
+        s_seenFrame = BRIDGE_NO_FRAME;
+        s_seenReady = TRUE;
+    }
+
+    // Remove one pair from the table with backward-shift deletion, so no
+    // tombstone is ever left behind to break a later probe chain.
+    void seenLedgerErase(int player, int id)
+    {
+        const unsigned int mask = (unsigned int)BRIDGE_SEEN_SLOTS - 1u;
+        unsigned int slot = seenHash(player, id) & mask;
+        while (s_seenTable[slot].player != BRIDGE_SEEN_EMPTY)
+        {
+            if (s_seenTable[slot].player == player && s_seenTable[slot].id == id)
+                break;
+            slot = (slot + 1) & mask;
+        }
+        if (s_seenTable[slot].player == BRIDGE_SEEN_EMPTY)
+            return;			// not present (should not happen)
+
+        unsigned int hole = slot;
+        unsigned int scan = slot;
+        for (;;)
+        {
+            scan = (scan + 1) & mask;
+            if (s_seenTable[scan].player == BRIDGE_SEEN_EMPTY)
+                break;
+
+            unsigned int home = seenHash(s_seenTable[scan].player, s_seenTable[scan].id) & mask;
+            Bool moveBack;
+            if (hole <= scan)
+                moveBack = (home <= hole || home > scan);
+            else
+                moveBack = (home <= hole && home > scan);
+
+            if (moveBack)
+            {
+                s_seenTable[hole] = s_seenTable[scan];
+                s_seenTable[scan].player = BRIDGE_SEEN_EMPTY;
+                hole = scan;
+            }
+        }
+    }
+
+    // Remember (player, id). A no-op when it is already remembered.
+    void seenLedgerAdd(int player, int id)
+    {
+        if (!s_seenReady)
+            seenLedgerClear();
+
+        const unsigned int mask = (unsigned int)BRIDGE_SEEN_SLOTS - 1u;
+        unsigned int slot = seenHash(player, id) & mask;
+        while (s_seenTable[slot].player != BRIDGE_SEEN_EMPTY)
+        {
+            if (s_seenTable[slot].player == player && s_seenTable[slot].id == id)
+                return;			// already remembered
+            slot = (slot + 1) & mask;
+        }
+
+        // Bound the ledger: before adding a brand-new pair, evict the oldest one.
+        if (s_seenOrderCount >= BRIDGE_SEEN_CAPACITY)
+        {
+            seenLedgerErase(s_seenOrder[s_seenOrderWrite].player, s_seenOrder[s_seenOrderWrite].id);
+            slot = seenHash(player, id) & mask;		// the erase may have moved the free slot
+            while (s_seenTable[slot].player != BRIDGE_SEEN_EMPTY)
+                slot = (slot + 1) & mask;
+        }
+        else
+        {
+            ++s_seenOrderCount;
+        }
+
+        s_seenTable[slot].player = player;
+        s_seenTable[slot].id = id;
+
+        s_seenOrder[s_seenOrderWrite].player = player;
+        s_seenOrder[s_seenOrderWrite].id = id;
+        s_seenOrderWrite = (s_seenOrderWrite + 1) % BRIDGE_SEEN_CAPACITY;
+    }
+
+    // TRUE when the bridge has itself seen this exact pair appear CLEAR.
+    Bool seenLedgerHas(int player, int id)
+    {
+        if (!s_seenReady)
+            seenLedgerClear();
+
+        const unsigned int mask = (unsigned int)BRIDGE_SEEN_SLOTS - 1u;
+        unsigned int slot = seenHash(player, id) & mask;
+        while (s_seenTable[slot].player != BRIDGE_SEEN_EMPTY)
+        {
+            if (s_seenTable[slot].player == player && s_seenTable[slot].id == id)
+                return TRUE;
+            slot = (slot + 1) & mask;
+        }
+        return FALSE;
+    }
 }
 
 BridgeServer::BridgeServer()
@@ -333,6 +494,7 @@ void BridgeServer::init()
     m_nextEventSeq = 1;
     s_prevSnapshot.clear();
     s_prevFrame = BRIDGE_NO_FRAME;
+    seenLedgerClear();
 }
 
 void BridgeServer::update()
@@ -761,6 +923,16 @@ void BridgeServer::buildStateJson(char *out, int outSize)
         return;
     }
 
+    // The seen-ledger maps a (player, id) pair to "this bridge saw it clear". The
+    // frame counter restarts and object ids are reused on a match reload, so a
+    // frame that ran backwards means every remembered pair is now stale.
+    unsigned int matchFrame = TheGameLogic->getFrame();
+    if (!s_seenReady)
+        seenLedgerClear();
+    else if (s_seenFrame != BRIDGE_NO_FRAME && matchFrame < s_seenFrame)
+        seenLedgerClear();
+    s_seenFrame = matchFrame;
+
     Int playerCount = ThePlayerList->getPlayerCount();
     Int observed = m_observedPlayer;
     if (observed < 0 || observed >= playerCount)
@@ -862,11 +1034,24 @@ void BridgeServer::buildStateJson(char *out, int outSize)
         if (!isOwn)
         {
             ObjectShroudStatus ss = obj->getShroudedStatus(observed);
-            // No cheating: SHROUDED objects are never emitted. Only CLEAR (fully
-            // visible) and FOGGED (memory of an object seen earlier) reach here.
-            if (ss == OBJECTSHROUD_CLEAR || ss == OBJECTSHROUD_FOGGED)
+
+            // No cheating: SHROUDED is never emitted, and FOGGED is emitted only
+            // when this bridge has itself seen that exact (player, id) pair clear
+            // in this match. A FOGGED object the bridge never saw clear is the
+            // engine's stale "seen before" memory talking, so it is dropped.
+            const char *seen = nullptr;
+            if (ss == OBJECTSHROUD_CLEAR)
             {
-                const char *seen = (ss == OBJECTSHROUD_FOGGED) ? "fogged" : "clear";
+                seenLedgerAdd(observed, (int)obj->getID());
+                seen = "clear";
+            }
+            else if (ss == OBJECTSHROUD_FOGGED && seenLedgerHas(observed, (int)obj->getID()))
+            {
+                seen = "fogged";
+            }
+
+            if (seen != nullptr)
+            {
                 appendFormat(out, outSize, length, "%s", (enemyEmitted > 0) ? "," : "");
                 appendObjectFragment(out, outSize, length, obj, TRUE, seen);
                 ++enemyEmitted;
@@ -1026,6 +1211,9 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
     location.y = 0;
     location.z = 0;
     ObjectID attackTarget = (ObjectID)0;
+    Int  orderTemplateID = 0;		// MSG_QUEUE_UNIT_CREATE / MSG_DOZER_CONSTRUCT
+    Int  orderProductionID = 0;		// MSG_QUEUE_UNIT_CREATE
+    Real orderAngle = 0.0f;		// MSG_DOZER_CONSTRUCT
 
     if (strcmp(kindValue, "move") == 0)
     {
@@ -1054,6 +1242,96 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
         }
         attackTarget = (ObjectID)targetRaw;
         orderType = GameMessage::MSG_DO_ATTACK_OBJECT;
+    }
+    else if (strcmp(kindValue, "train") == 0)
+    {
+        // The logic reads the producer from the *current selection*, so exactly one
+        // id (the producer) is required; passing several is refused with this text.
+        if (acceptedCount != 1)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"train needs one producer id\"}");
+            return;
+        }
+
+        char templateValue[BRIDGE_ORDER_VALUE];
+        if (TheThingFactory == nullptr ||
+            !queryGetValue(query, queryLength, "tt", templateValue, sizeof(templateValue)) ||
+            templateValue[0] == 0)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        const ThingTemplate *tpl = TheThingFactory->findTemplate(AsciiString(templateValue));
+        if (tpl == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        // The producer must own a production interface; its requestUniqueUnitID()
+        // reserves the queue slot, exactly the call the control bar makes.
+        Object *producer = TheGameLogic->findObjectByID(accepted[0]);
+        ProductionUpdateInterface *pu = (producer != nullptr) ? producer->getProductionUpdateInterface() : nullptr;
+        if (pu == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad producer\"}");
+            return;
+        }
+
+        orderTemplateID = (Int)tpl->getTemplateID();
+        orderProductionID = (Int)pu->requestUniqueUnitID();
+        orderType = GameMessage::MSG_QUEUE_UNIT_CREATE;
+    }
+    else if (strcmp(kindValue, "build") == 0)
+    {
+        // One dozer/worker places one structure; the logic takes the builder from
+        // the *current selection*, so exactly one id is required and several are
+        // refused with this text.
+        if (acceptedCount != 1)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"build needs one dozer id\"}");
+            return;
+        }
+
+        char templateValue[BRIDGE_ORDER_VALUE];
+        if (TheThingFactory == nullptr ||
+            !queryGetValue(query, queryLength, "tt", templateValue, sizeof(templateValue)) ||
+            templateValue[0] == 0)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        const ThingTemplate *tpl = TheThingFactory->findTemplate(AsciiString(templateValue));
+        if (tpl == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad template\"}");
+            return;
+        }
+
+        Real xValue = 0;
+        Real yValue = 0;
+        if (!queryGetValue(query, queryLength, "x", value, sizeof(value)) || !parseRealValue(value, xValue) ||
+            !queryGetValue(query, queryLength, "y", value, sizeof(value)) || !parseRealValue(value, yValue))
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad coords\"}");
+            return;
+        }
+
+        // The angle is optional; when absent the structure faces 0.
+        orderAngle = 0.0f;
+        if (queryGetValue(query, queryLength, "a", value, sizeof(value)) && !parseRealValue(value, orderAngle))
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad angle\"}");
+            return;
+        }
+
+        location.x = xValue;
+        location.y = yValue;
+        location.z = 0;
+        orderTemplateID = (Int)tpl->getTemplateID();
+        orderType = GameMessage::MSG_DOZER_CONSTRUCT;
     }
     else
     {
@@ -1088,9 +1366,28 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
     {
         orderMessage->friend_setPlayerIndex(playerIndex);
         if (orderType == GameMessage::MSG_DO_MOVETO)
+        {
             orderMessage->appendLocationArgument(location);
-        else
+        }
+        else if (orderType == GameMessage::MSG_DO_ATTACK_OBJECT)
+        {
             orderMessage->appendObjectIDArgument(attackTarget);
+        }
+        else if (orderType == GameMessage::MSG_QUEUE_UNIT_CREATE)
+        {
+            // The producer is taken from the selection above; append the template
+            // id then the reserved production id (ControlBarCommandProcessing).
+            orderMessage->appendIntegerArgument(orderTemplateID);
+            orderMessage->appendIntegerArgument(orderProductionID);
+        }
+        else if (orderType == GameMessage::MSG_DOZER_CONSTRUCT)
+        {
+            // Template id, world location, then facing angle -- the order
+            // PlaceEventTranslator uses for MSG_DOZER_CONSTRUCT.
+            orderMessage->appendIntegerArgument(orderTemplateID);
+            orderMessage->appendLocationArgument(location);
+            orderMessage->appendRealArgument(orderAngle);
+        }
         list->appendMessage(orderMessage);
     }
 
