@@ -13,7 +13,9 @@ enum BridgeLimits
 {
     BRIDGE_MAX_CLIENTS   = 4,     // concurrent clients we will hold
     BRIDGE_REQUEST_LIMIT = 1024,  // max bytes of a request we accumulate
-    BRIDGE_READ_CHUNK    = 256    // bytes read from one socket per frame
+    BRIDGE_READ_CHUNK    = 256,   // bytes read from one socket per frame
+    BRIDGE_ORDER_VALUE   = 1024,  // max bytes of a single /order query value
+    BRIDGE_MAX_ORDER_IDS = 64     // max unit ids accepted by one /order request
 };
 
 // A small, non-blocking loopback TCP listener that exposes basic game state as
@@ -45,6 +47,7 @@ private:
     void closeClient(int index);
     void sendAll(SOCKET socket, const char *data, int length);
     void buildStateJson(char *out, int outSize);
+    void handleOrder(const char *query, int queryLength, char *out, int outSize);
 
     bool   m_initialized;
     SOCKET m_listenSocket;

@@ -2,12 +2,15 @@
 
 #include "GameLogic/System/Bridge/BridgeServer.h"
 
+#include "Common/MessageStream.h"
 #include "Common/Player.h"
 #include "Common/PlayerList.h"
 #include "GameLogic/GameLogic.h"
+#include "GameLogic/Object.h"
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // The bridge listens on the loopback interface only, so nothing outside this
@@ -39,6 +42,93 @@ namespace
             length = outSize - 1;	// truncated; keep the terminator valid
         else
             length += written;
+    }
+
+    // Copy the value of one "key=value" pair out of a bounded query string
+    // (the part of the request after '?', with no trailing space or CRLF).
+    // Returns TRUE only when the key is present; an empty value is still a hit.
+    Bool queryGetValue(const char *query, int queryLength, const char *key, char *outValue, int outValueSize)
+    {
+        if (outValue != nullptr && outValueSize > 0)
+            outValue[0] = 0;
+
+        if (query == nullptr || key == nullptr || outValue == nullptr || outValueSize <= 0 || queryLength <= 0)
+            return FALSE;
+
+        const int keyLength = (int)strlen(key);
+        int tokenStart = 0;
+
+        while (tokenStart < queryLength)
+        {
+            // A token runs from tokenStart up to the next '&' (or the end).
+            int tokenEnd = tokenStart;
+            while (tokenEnd < queryLength && query[tokenEnd] != '&')
+                ++tokenEnd;
+
+            // Locate the '=' inside this token, if any.
+            int equalsAt = -1;
+            int scan;
+            for (scan = tokenStart; scan < tokenEnd; ++scan)
+            {
+                if (query[scan] == '=')
+                {
+                    equalsAt = scan;
+                    break;
+                }
+            }
+
+            if (equalsAt >= 0 && (equalsAt - tokenStart) == keyLength &&
+                strncmp(query + tokenStart, key, keyLength) == 0)
+            {
+                int valueStart = equalsAt + 1;
+                int valueLength = tokenEnd - valueStart;
+                if (valueLength > outValueSize - 1)
+                    valueLength = outValueSize - 1;
+                memcpy(outValue, query + valueStart, valueLength);
+                outValue[valueLength] = 0;
+                return TRUE;
+            }
+
+            tokenStart = tokenEnd + 1;
+        }
+
+        return FALSE;
+    }
+
+    // Strict decimal integer parse: the whole string must be a number.
+    Bool parseLongValue(const char *text, long &outValue)
+    {
+        if (text == nullptr || text[0] == 0)
+            return FALSE;
+
+        char *end = nullptr;
+        long parsed = strtol(text, &end, 10);
+        if (end == text || end == nullptr || *end != 0)
+            return FALSE;
+
+        outValue = parsed;
+        return TRUE;
+    }
+
+    // Strict real parse that also rejects NaN and infinities, so a bad /order
+    // coordinate can never reach the logic as a non-finite position.
+    Bool parseRealValue(const char *text, Real &outValue)
+    {
+        if (text == nullptr || text[0] == 0)
+            return FALSE;
+
+        char *end = nullptr;
+        double parsed = strtod(text, &end);
+        if (end == text || end == nullptr || *end != 0)
+            return FALSE;
+
+        if (parsed != parsed)			// NaN
+            return FALSE;
+        if (parsed > 1.0e30 || parsed < -1.0e30)	// +/- infinity or absurd magnitude
+            return FALSE;
+
+        outValue = (Real)parsed;
+        return TRUE;
     }
 }
 
@@ -246,16 +336,42 @@ void BridgeServer::respond(int index)
 {
     Client &client = m_clients[index];
 
-    // Only "GET /state" is served; any other path gets a 404 body.
+    // Only "GET /state" and "GET /order" are served; any other path gets a
+    // 404 body.
     Bool isStateRequest =
         strncmp(client.buffer, "GET /state", 10) == 0 &&
         (client.buffer[10] == ' ' || client.buffer[10] == '?' || client.buffer[10] == 0);
 
+    Bool isOrderRequest =
+        strncmp(client.buffer, "GET /order", 10) == 0 &&
+        (client.buffer[10] == ' ' || client.buffer[10] == '?' || client.buffer[10] == 0);
+
     char body[1024];
+    const char *status = "200 OK";
     if (isStateRequest)
+    {
         buildStateJson(body, sizeof(body));
+    }
+    else if (isOrderRequest)
+    {
+        // The query, if any, starts right after "GET /order" and is bounded by
+        // the space that precedes the HTTP version.
+        const char *query = client.buffer + 10;
+        int queryLength = 0;
+        if (*query == '?')
+        {
+            ++query;			// skip the '?'
+            while (query[queryLength] != 0 && query[queryLength] != ' ' &&
+                   query[queryLength] != '\r' && query[queryLength] != '\n')
+                ++queryLength;
+        }
+        handleOrder(query, queryLength, body, sizeof(body));
+    }
     else
+    {
         strcpy(body, "{\"error\":\"not found\"}");
+        status = "404 Not Found";
+    }
 
     char response[1280];
     int written = snprintf(response, sizeof(response),
@@ -265,7 +381,7 @@ void BridgeServer::respond(int index)
         "Connection: close\r\n"
         "\r\n"
         "%s",
-        isStateRequest ? "200 OK" : "404 Not Found",
+        status,
         (int)strlen(body), body);
 
     if (written < 0)
@@ -336,6 +452,185 @@ void BridgeServer::buildStateJson(char *out, int outSize)
     }
 
     appendFormat(out, outSize, length, "]}");
+}
+
+void BridgeServer::handleOrder(const char *query, int queryLength, char *out, int outSize)
+{
+    // Orders only make sense while a real match is running. In the shell (or
+    // before a match loads) the logic has no selection to act on, so refuse
+    // rather than silently no-op.
+    if (TheGameLogic == nullptr || ThePlayerList == nullptr ||
+        !TheGameLogic->isInGame() || TheGameLogic->isInShellGame())
+    {
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"no game\"}");
+        return;
+    }
+
+    char value[BRIDGE_ORDER_VALUE];
+
+    // ---- player index ----------------------------------------------------
+    long playerRaw = 0;
+    if (!queryGetValue(query, queryLength, "p", value, sizeof(value)) ||
+        !parseLongValue(value, playerRaw) ||
+        playerRaw < 0 || playerRaw >= (long)ThePlayerList->getPlayerCount())
+    {
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad player\"}");
+        return;
+    }
+
+    const Int playerIndex = (Int)playerRaw;
+    Player *player = ThePlayerList->getNthPlayer(playerIndex);
+    if (player == nullptr)
+    {
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad player\"}");
+        return;
+    }
+
+    // ---- unit ids --------------------------------------------------------
+    // The command messages carry no object list of their own: the logic applies
+    // MSG_DO_MOVETO / MSG_DO_ATTACK_OBJECT to the issuing player's *current
+    // selection*. So the requested ids are resolved here (live objects owned by
+    // that player only) and become a leading MSG_CREATE_SELECTED_GROUP.
+    char idsValue[BRIDGE_ORDER_VALUE];
+    if (!queryGetValue(query, queryLength, "ids", idsValue, sizeof(idsValue)) || idsValue[0] == 0)
+    {
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"no units\"}");
+        return;
+    }
+
+    ObjectID accepted[BRIDGE_MAX_ORDER_IDS];
+    int acceptedCount = 0;
+    const char *cursor = idsValue;
+    while (*cursor != 0 && acceptedCount < BRIDGE_MAX_ORDER_IDS)
+    {
+        const char *comma = strchr(cursor, ',');
+        int tokenLength = comma ? (int)(comma - cursor) : (int)strlen(cursor);
+
+        if (tokenLength > 0)
+        {
+            char token[32];
+            if (tokenLength >= (int)sizeof(token))
+                tokenLength = (int)sizeof(token) - 1;
+            memcpy(token, cursor, tokenLength);
+            token[tokenLength] = 0;
+
+            long idRaw = 0;
+            if (parseLongValue(token, idRaw) && idRaw >= 0)
+            {
+                ObjectID id = (ObjectID)idRaw;
+                Object *obj = TheGameLogic->findObjectByID(id);
+                if (obj != nullptr && obj->getControllingPlayer() == player)
+                    accepted[acceptedCount++] = id;
+            }
+        }
+
+        if (comma == nullptr)
+            break;
+        cursor = comma + 1;
+    }
+
+    if (acceptedCount <= 0)
+    {
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"no units\"}");
+        return;
+    }
+
+    // ---- order kind ------------------------------------------------------
+    char kindValue[BRIDGE_ORDER_VALUE];
+    if (!queryGetValue(query, queryLength, "k", kindValue, sizeof(kindValue)))
+    {
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad order\"}");
+        return;
+    }
+
+    GameMessage::Type orderType = GameMessage::MSG_INVALID;
+    Coord3D location;
+    location.x = 0;
+    location.y = 0;
+    location.z = 0;
+    ObjectID attackTarget = (ObjectID)0;
+
+    if (strcmp(kindValue, "move") == 0)
+    {
+        Real xValue = 0;
+        Real yValue = 0;
+        if (!queryGetValue(query, queryLength, "x", value, sizeof(value)) || !parseRealValue(value, xValue) ||
+            !queryGetValue(query, queryLength, "y", value, sizeof(value)) || !parseRealValue(value, yValue))
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad coords\"}");
+            return;
+        }
+        location.x = xValue;
+        location.y = yValue;
+        location.z = 0;
+        orderType = GameMessage::MSG_DO_MOVETO;
+    }
+    else if (strcmp(kindValue, "attack") == 0)
+    {
+        long targetRaw = 0;
+        if (!queryGetValue(query, queryLength, "target", value, sizeof(value)) ||
+            !parseLongValue(value, targetRaw) || targetRaw < 0 ||
+            TheGameLogic->findObjectByID((ObjectID)targetRaw) == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad target\"}");
+            return;
+        }
+        attackTarget = (ObjectID)targetRaw;
+        orderType = GameMessage::MSG_DO_ATTACK_OBJECT;
+    }
+    else
+    {
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad order\"}");
+        return;
+    }
+
+    // ---- build the command list -----------------------------------------
+    CommandList *list = new CommandList();
+    if (list == nullptr)
+    {
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"out of memory\"}");
+        return;
+    }
+
+    GameMessage *selectMessage = newInstance(GameMessage)(GameMessage::MSG_CREATE_SELECTED_GROUP_NO_SOUND);
+    GameMessage *orderMessage = nullptr;
+
+    if (selectMessage != nullptr)
+    {
+        selectMessage->friend_setPlayerIndex(playerIndex);
+        selectMessage->appendBooleanArgument(TRUE);	// TRUE = replace the selection
+        int i;
+        for (i = 0; i < acceptedCount; ++i)
+            selectMessage->appendObjectIDArgument(accepted[i]);
+        list->appendMessage(selectMessage);
+
+        orderMessage = newInstance(GameMessage)(orderType);
+    }
+
+    if (orderMessage != nullptr)
+    {
+        orderMessage->friend_setPlayerIndex(playerIndex);
+        if (orderType == GameMessage::MSG_DO_MOVETO)
+            orderMessage->appendLocationArgument(location);
+        else
+            orderMessage->appendObjectIDArgument(attackTarget);
+        list->appendMessage(orderMessage);
+    }
+
+    if (selectMessage == nullptr || orderMessage == nullptr)
+    {
+        // delete of the list destroys whatever was attached to it.
+        delete list;
+        snprintf(out, outSize, "{\"ok\":false,\"error\":\"out of memory\"}");
+        return;
+    }
+
+    // Run the command through the same entry point the network command list
+    // uses. The messages are owned by the list, so it is destroyed afterwards.
+    TheGameLogic->processCommandList(list);
+    delete list;
+
+    snprintf(out, outSize, "{\"ok\":true,\"issued\":%d}", acceptedCount);
 }
 
 void BridgeServer::shutdown()
