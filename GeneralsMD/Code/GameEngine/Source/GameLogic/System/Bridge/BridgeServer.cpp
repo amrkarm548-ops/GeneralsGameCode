@@ -2,12 +2,16 @@
 
 #include "GameLogic/System/Bridge/BridgeServer.h"
 
+#include "Common/Energy.h"
 #include "Common/MessageStream.h"
 #include "Common/Player.h"
 #include "Common/PlayerList.h"
+#include "Common/ThingTemplate.h"
 #include "GameLogic/GameLogic.h"
+#include "GameLogic/Module/BodyModule.h"
 #include "GameLogic/Object.h"
 
+#include <map>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +25,10 @@ BridgeServer *TheBridgeServer = nullptr;
 
 namespace
 {
+    // Sentinel for "no snapshot has been taken yet" in this match. Using a real
+    // value (rather than 0) keeps frame 0 from being mistaken for "not sampled".
+    const unsigned int BRIDGE_NO_FRAME = (unsigned int)-1;
+
     // snprintf wrapper that never lets the running length run past the buffer.
     // snprintf reports the length it would have written, so a truncated result
     // is clamped here instead of being trusted.
@@ -42,6 +50,84 @@ namespace
             length = outSize - 1;	// truncated; keep the terminator valid
         else
             length += written;
+    }
+
+    // Copy a name into dst keeping printable ASCII only. Any quote, backslash or
+    // non-printable byte becomes '_' so an unexpected byte can never break out
+    // of the JSON string it is written into.
+    void sanitizeName(const char *src, char *dst, int dstSize)
+    {
+        int i = 0;
+        if (dst == nullptr || dstSize <= 0)
+            return;
+
+        if (src != nullptr)
+        {
+            for (; src[i] != 0 && i < dstSize - 1; ++i)
+            {
+                unsigned char c = (unsigned char)src[i];
+                if (c == '"' || c == '\\' || c < 0x20 || c > 0x7e)
+                    dst[i] = '_';
+                else
+                    dst[i] = (char)c;
+            }
+        }
+        dst[i] = 0;
+    }
+
+    // Health as a 0..1 ratio. getMaxHealth() can be zero for a few effect
+    // objects, so the division is guarded and reports 0.0 rather than a NaN.
+    Real objectHealthRatio(Object *obj)
+    {
+        if (obj == nullptr)
+            return 0.0f;
+
+        BodyModuleInterface *body = obj->getBodyModule();
+        if (body == nullptr)
+            return 0.0f;
+
+        Real maxHealth = body->getMaxHealth();
+        if (maxHealth <= 0.0f)
+            return 0.0f;
+
+        Real health = body->getHealth();
+        if (health < 0.0f)
+            health = 0.0f;
+        if (health > maxHealth)
+            health = maxHealth;		// a few modules over-heal; clamp for sane output
+
+        return health / maxHealth;
+    }
+
+    // Append one object as a JSON fragment. withSeen adds the fog qualifier that
+    // enemy_known entries carry; own entries omit it.
+    void appendObjectFragment(char *out, int outSize, int &length, Object *obj, Bool withSeen, const char *seen)
+    {
+        if (obj == nullptr)
+            return;
+
+        const Coord3D *pos = obj->getPosition();
+        Real x = (pos != nullptr) ? pos->x : 0.0f;
+        Real y = (pos != nullptr) ? pos->y : 0.0f;
+        Real hp = objectHealthRatio(obj);
+        int isBuilding = obj->isKindOf(KINDOF_STRUCTURE) ? 1 : 0;
+
+        char typeName[48];
+        const ThingTemplate *tpl = obj->getTemplate();
+        sanitizeName((tpl != nullptr) ? tpl->getName().str() : "", typeName, (int)sizeof(typeName));
+
+        if (withSeen)
+        {
+            appendFormat(out, outSize, length,
+                "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"seen\":\"%s\"}",
+                (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, seen);
+        }
+        else
+        {
+            appendFormat(out, outSize, length,
+                "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d}",
+                (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding);
+        }
     }
 
     // Copy the value of one "key=value" pair out of a bounded query string
@@ -130,11 +216,35 @@ namespace
         outValue = (Real)parsed;
         return TRUE;
     }
+
+    // ---- previous-refresh snapshot used to derive created/destroyed/damaged ----
+    // It stores plain values (never Object pointers): an object can be destroyed
+    // between two refreshes, so the event for it must be built from remembered
+    // data, not from a dangling pointer.
+    struct PrevEntry
+    {
+        float hp;
+        float x;
+        float y;
+        char  type[48];
+    };
+
+    typedef std::map<unsigned int, PrevEntry> SnapshotMap;
+
+    SnapshotMap  s_prevSnapshot;                  // cleared by init() / player change
+    unsigned int s_prevFrame = BRIDGE_NO_FRAME;   // frame of the last snapshot
 }
 
 BridgeServer::BridgeServer()
     : m_initialized(false),
-      m_listenSocket(INVALID_SOCKET)
+      m_listenSocket(INVALID_SOCKET),
+      m_stateCacheLength(0),
+      m_lastCacheFrame(0),
+      m_cacheValid(false),
+      m_observedPlayer(0),
+      m_eventCount(0),
+      m_eventWrite(0),
+      m_nextEventSeq(1)
 {
     for (int i = 0; i < BRIDGE_MAX_CLIENTS; ++i)
     {
@@ -142,6 +252,10 @@ BridgeServer::BridgeServer()
         m_clients[i].length = 0;
         m_clients[i].buffer[0] = 0;
     }
+
+    m_stateCache[0] = 0;
+    m_eventsBuffer[0] = 0;
+    memset(m_events, 0, sizeof(m_events));
 }
 
 BridgeServer::~BridgeServer()
@@ -207,12 +321,37 @@ void BridgeServer::init()
 
     m_listenSocket = listenSocket;
     m_initialized = true;
+
+    // A fresh start (first run, or a match reload): drop the cached body and any
+    // event history so nothing from the previous match is reported.
+    m_stateCacheLength = 0;
+    m_cacheValid = false;
+    m_lastCacheFrame = 0;
+    m_eventCount = 0;
+    m_eventWrite = 0;
+    m_nextEventSeq = 1;
+    s_prevSnapshot.clear();
+    s_prevFrame = BRIDGE_NO_FRAME;
 }
 
 void BridgeServer::update()
 {
     if (!m_initialized)
         return;
+
+    // Rebuild the cached state (and record events) on a fixed cadence, not every
+    // frame, so the bridge costs almost nothing on the frames in between.
+    if (TheGameLogic != nullptr)
+    {
+        unsigned int frame = TheGameLogic->getFrame();
+        if (!m_cacheValid ||
+            frame < m_lastCacheFrame ||
+            (frame - m_lastCacheFrame) >= (unsigned int)BRIDGE_CACHE_INTERVAL)
+        {
+            refreshCache();
+            m_lastCacheFrame = frame;
+        }
+    }
 
     // Ask the OS which sockets are ready right now. The timeout is zero, so
     // this call never waits -- the game frame must not block here.
@@ -284,6 +423,11 @@ void BridgeServer::acceptClients()
         return;
     }
 
+    // A large send buffer lets a multi-hundred-kilobyte /state body be handed to
+    // the kernel in a single send(), so a big reply never stalls a frame.
+    int sendBuffer = BRIDGE_SEND_BUFFER;
+    setsockopt(clientSocket, SOL_SOCKET, SO_SNDBUF, (const char *)&sendBuffer, sizeof(sendBuffer));
+
     m_clients[slot].socket = clientSocket;
     m_clients[slot].length = 0;
     m_clients[slot].buffer[0] = 0;
@@ -332,63 +476,81 @@ void BridgeServer::readClient(int index)
     }
 }
 
+// Break the query off a request line that begins with `prefix` (the exact path,
+// e.g. "GET /state"), returning its length. Returns -1 when the request is for
+// a different path.
+static int extractQuery(const char *buffer, const char *prefix, int prefixLength, const char **outQuery)
+{
+    if (strncmp(buffer, prefix, prefixLength) != 0)
+        return -1;
+
+    char after = buffer[prefixLength];
+    if (after != ' ' && after != '?' && after != 0)
+        return -1;
+
+    const char *query = buffer + prefixLength;
+    int length = 0;
+    if (*query == '?')
+    {
+        ++query;			// skip the '?'
+        while (query[length] != 0 && query[length] != ' ' &&
+               query[length] != '\r' && query[length] != '\n')
+            ++length;
+    }
+
+    *outQuery = query;
+    return length;
+}
+
 void BridgeServer::respond(int index)
 {
     Client &client = m_clients[index];
 
-    // Only "GET /state" and "GET /order" are served; any other path gets a
-    // 404 body.
-    Bool isStateRequest =
-        strncmp(client.buffer, "GET /state", 10) == 0 &&
-        (client.buffer[10] == ' ' || client.buffer[10] == '?' || client.buffer[10] == 0);
+    const char *query = nullptr;
+    int queryLength = extractQuery(client.buffer, "GET /state", 10, &query);
 
-    Bool isOrderRequest =
-        strncmp(client.buffer, "GET /order", 10) == 0 &&
-        (client.buffer[10] == ' ' || client.buffer[10] == '?' || client.buffer[10] == 0);
-
-    char body[1024];
-    const char *status = "200 OK";
-    if (isStateRequest)
+    if (queryLength >= 0)
     {
-        buildStateJson(body, sizeof(body));
-    }
-    else if (isOrderRequest)
-    {
-        // The query, if any, starts right after "GET /order" and is bounded by
-        // the space that precedes the HTTP version.
-        const char *query = client.buffer + 10;
-        int queryLength = 0;
-        if (*query == '?')
+        // An optional ?player=N switches the observed player (whose fog both
+        // /state and /events respect) and rebuilds the cache immediately.
+        if (ThePlayerList != nullptr && query != nullptr)
         {
-            ++query;			// skip the '?'
-            while (query[queryLength] != 0 && query[queryLength] != ' ' &&
-                   query[queryLength] != '\r' && query[queryLength] != '\n')
-                ++queryLength;
+            char value[BRIDGE_ORDER_VALUE];
+            long playerRaw = 0;
+            if (queryGetValue(query, queryLength, "player", value, sizeof(value)) &&
+                parseLongValue(value, playerRaw) &&
+                playerRaw >= 0 && playerRaw < (long)ThePlayerList->getPlayerCount())
+            {
+                setObservedPlayer((int)playerRaw);
+            }
         }
-        handleOrder(query, queryLength, body, sizeof(body));
-    }
-    else
-    {
-        strcpy(body, "{\"error\":\"not found\"}");
-        status = "404 Not Found";
-    }
 
-    char response[1280];
-    int written = snprintf(response, sizeof(response),
-        "HTTP/1.1 %s\r\n"
-        "Content-Type: application/json\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-        "%s",
-        status,
-        (int)strlen(body), body);
+        if (!m_cacheValid)
+            refreshCache();
 
-    if (written < 0)
+        sendResponse(client.socket, "200 OK", m_stateCache, m_stateCacheLength);
         return;
+    }
 
-    int length = (written < (int)sizeof(response)) ? written : (int)sizeof(response) - 1;
-    sendAll(client.socket, response, length);
+    queryLength = extractQuery(client.buffer, "GET /events", 11, &query);
+    if (queryLength >= 0)
+    {
+        buildEventsJson(query, queryLength, m_eventsBuffer, sizeof(m_eventsBuffer));
+        sendResponse(client.socket, "200 OK", m_eventsBuffer, (int)strlen(m_eventsBuffer));
+        return;
+    }
+
+    queryLength = extractQuery(client.buffer, "GET /order", 10, &query);
+    if (queryLength >= 0)
+    {
+        char body[256];
+        handleOrder(query, queryLength, body, sizeof(body));
+        sendResponse(client.socket, "200 OK", body, (int)strlen(body));
+        return;
+    }
+
+    const char *notFound = "{\"error\":\"not found\"}";
+    sendResponse(client.socket, "404 Not Found", notFound, (int)strlen(notFound));
 }
 
 void BridgeServer::closeClient(int index)
@@ -425,8 +587,172 @@ void BridgeServer::sendAll(SOCKET socket, const char *data, int length)
     }
 }
 
+// Send a complete HTTP/1.1 response: headers, then the body as a second write.
+// Splitting the two avoids a second large buffer just to concatenate them.
+void BridgeServer::sendResponse(SOCKET socket, const char *status, const char *body, int bodyLength)
+{
+    if (body == nullptr || bodyLength < 0)
+        bodyLength = 0;
+
+    char header[256];
+    int written = snprintf(header, sizeof(header),
+        "HTTP/1.1 %s\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: %d\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        status, bodyLength);
+
+    if (written < 0)
+        return;
+
+    int headerLength = (written < (int)sizeof(header)) ? written : (int)sizeof(header) - 1;
+    sendAll(socket, header, headerLength);
+
+    if (bodyLength > 0)
+        sendAll(socket, body, bodyLength);
+}
+
+void BridgeServer::setObservedPlayer(int playerIndex)
+{
+    if (playerIndex == m_observedPlayer)
+        return;
+
+    m_observedPlayer = playerIndex;
+
+    // The snapshot was scoped to the old player's fog of war, so drop it: the
+    // next refresh would otherwise report a burst of spurious created/destroyed
+    // events for objects that only differ because the viewer changed.
+    s_prevSnapshot.clear();
+    s_prevFrame = BRIDGE_NO_FRAME;
+    m_cacheValid = false;
+    refreshCache();
+}
+
+void BridgeServer::refreshCache()
+{
+    buildStateJson(m_stateCache, sizeof(m_stateCache));
+    m_stateCacheLength = (int)strlen(m_stateCache);
+    m_cacheValid = true;
+
+    // ---- advance the event snapshot (only meaningful while a match runs) ----
+    if (TheGameLogic == nullptr || ThePlayerList == nullptr)
+    {
+        s_prevSnapshot.clear();
+        s_prevFrame = BRIDGE_NO_FRAME;
+        return;
+    }
+
+    Int playerCount = ThePlayerList->getPlayerCount();
+    Int observed = m_observedPlayer;
+    if (observed < 0 || observed >= playerCount)
+        observed = 0;
+
+    unsigned int frame = TheGameLogic->getFrame();
+
+    // The very first sample of a match, or a frame that went backwards (a match
+    // reload), primes the snapshot without emitting a created event for every
+    // object already on the map.
+    Bool firstSample = (s_prevFrame == BRIDGE_NO_FRAME);
+    if (!firstSample && frame < s_prevFrame)
+    {
+        s_prevSnapshot.clear();
+        firstSample = TRUE;
+    }
+
+    SnapshotMap current;
+
+    Object *obj = TheGameLogic->getFirstObject();
+    while (obj != nullptr)
+    {
+        Object *next = obj->getNextObject();
+
+        Player *owner = obj->getControllingPlayer();
+        Bool isOwn = (owner != nullptr && owner->getPlayerIndex() == observed);
+
+        Bool known = isOwn;
+        ObjectShroudStatus ss = OBJECTSHROUD_SHROUDED;
+        if (!known)
+        {
+            ss = obj->getShroudedStatus(observed);
+            // No cheating: only CLEAR or FOGGED objects are ever tracked.
+            known = (ss == OBJECTSHROUD_CLEAR || ss == OBJECTSHROUD_FOGGED);
+        }
+
+        if (known)
+        {
+            PrevEntry entry;
+            entry.hp = objectHealthRatio(obj);
+            const Coord3D *pos = obj->getPosition();
+            entry.x = (pos != nullptr) ? pos->x : 0.0f;
+            entry.y = (pos != nullptr) ? pos->y : 0.0f;
+            const ThingTemplate *tpl = obj->getTemplate();
+            sanitizeName((tpl != nullptr) ? tpl->getName().str() : "", entry.type, (int)sizeof(entry.type));
+            current[(unsigned int)obj->getID()] = entry;
+        }
+
+        obj = next;
+    }
+
+    if (!firstSample)
+    {
+        SnapshotMap::iterator it;
+
+        // created / damaged: walk the new snapshot and compare with the old one.
+        for (it = current.begin(); it != current.end(); ++it)
+        {
+            SnapshotMap::iterator prev = s_prevSnapshot.find(it->first);
+            if (prev == s_prevSnapshot.end())
+            {
+                pushEvent(BRIDGE_EVENT_CREATED, (int)it->first,
+                    it->second.x, it->second.y, it->second.hp, it->second.type, -1, frame);
+            }
+            else if (it->second.hp < prev->second.hp)
+            {
+                pushEvent(BRIDGE_EVENT_DAMAGED, (int)it->first,
+                    it->second.x, it->second.y, it->second.hp, it->second.type, -1, frame);
+            }
+        }
+
+        // destroyed: anything in the old snapshot that is gone now.
+        for (it = s_prevSnapshot.begin(); it != s_prevSnapshot.end(); ++it)
+        {
+            if (current.find(it->first) == current.end())
+            {
+                pushEvent(BRIDGE_EVENT_DESTROYED, (int)it->first,
+                    it->second.x, it->second.y, it->second.hp, it->second.type, -1, frame);
+            }
+        }
+    }
+
+    s_prevSnapshot.swap(current);
+    s_prevFrame = frame;
+}
+
+void BridgeServer::pushEvent(int kind, int id, float x, float y, float hp, const char *type, int by, unsigned int tick)
+{
+    BridgeEvent &event = m_events[m_eventWrite];
+
+    event.seq = m_nextEventSeq++;
+    event.tick = tick;
+    event.kind = kind;
+    event.id = id;
+    event.x = x;
+    event.y = y;
+    event.hp = hp;
+    event.by = by;
+    sanitizeName(type, event.type, (int)sizeof(event.type));
+
+    m_eventWrite = (m_eventWrite + 1) % BRIDGE_EVENT_CAPACITY;
+    if (m_eventCount < BRIDGE_EVENT_CAPACITY)
+        ++m_eventCount;
+}
+
 void BridgeServer::buildStateJson(char *out, int outSize)
 {
+    if (out == nullptr || outSize <= 0)
+        return;
+
     // Before a match is loaded the game singletons may be null.
     if (ThePlayerList == nullptr || TheGameLogic == nullptr)
     {
@@ -434,13 +760,21 @@ void BridgeServer::buildStateJson(char *out, int outSize)
         return;
     }
 
+    Int playerCount = ThePlayerList->getPlayerCount();
+    Int observed = m_observedPlayer;
+    if (observed < 0 || observed >= playerCount)
+        observed = 0;
+
     int length = 0;
-    appendFormat(out, outSize, length, "{\"ready\":true,\"paused\":%s,\"objects\":%u,\"players\":[",
+    appendFormat(out, outSize, length,
+        "{\"ready\":true,\"tick\":%u,\"paused\":%s,\"objects\":%u,\"players\":[",
+        (unsigned int)TheGameLogic->getFrame(),
         TheGameLogic->isGamePaused() ? "true" : "false",
         (unsigned int)TheGameLogic->getObjectCount());
 
-    Int playerCount = ThePlayerList->getPlayerCount();
-    for (Int i = 0; i < playerCount; ++i)
+    // The players array keeps the shape it always had (i + money).
+    Int i;
+    for (i = 0; i < playerCount; ++i)
     {
         Player *player = ThePlayerList->getNthPlayer(i);
         UnsignedInt money = 0;
@@ -449,6 +783,131 @@ void BridgeServer::buildStateJson(char *out, int outSize)
 
         appendFormat(out, outSize, length, "%s{\"i\":%d,\"money\":%u}",
             (i > 0) ? "," : "", (int)i, (unsigned int)money);
+    }
+
+    appendFormat(out, outSize, length, "]");
+
+    // ---- the observed player, with money and power ----
+    Player *viewer = (playerCount > 0) ? ThePlayerList->getNthPlayer(observed) : nullptr;
+    unsigned int viewerMoney = 0;
+    int produced = 0;
+    int consumed = 0;
+    if (viewer != nullptr)
+    {
+        if (viewer->getMoney() != nullptr)
+            viewerMoney = viewer->getMoney()->countMoney();
+        if (viewer->getEnergy() != nullptr)
+        {
+            produced = viewer->getEnergy()->getProduction();
+            consumed = viewer->getEnergy()->getConsumption();
+        }
+    }
+
+    appendFormat(out, outSize, length,
+        ",\"player\":{\"index\":%d,\"money\":%u,\"power\":{\"produced\":%d,\"consumed\":%d}}",
+        (int)observed, viewerMoney, produced, consumed);
+
+    // ---- own objects, then the enemy objects the viewer may know about ----
+    // One shared budget bounds the total number of objects in the reply.
+    int emitted = 0;
+
+    appendFormat(out, outSize, length, ",\"own\":[");
+    Object *obj = TheGameLogic->getFirstObject();
+    while (obj != nullptr)
+    {
+        Object *next = obj->getNextObject();
+        if (emitted >= BRIDGE_MAX_OBJECTS)
+            break;
+
+        Player *owner = obj->getControllingPlayer();
+        if (owner != nullptr && owner->getPlayerIndex() == observed)
+        {
+            appendFormat(out, outSize, length, "%s", (emitted > 0) ? "," : "");
+            appendObjectFragment(out, outSize, length, obj, FALSE, nullptr);
+            ++emitted;
+        }
+
+        obj = next;
+    }
+
+    appendFormat(out, outSize, length, "],\"enemy_known\":[");
+    int enemyEmitted = 0;
+    obj = TheGameLogic->getFirstObject();
+    while (obj != nullptr)
+    {
+        Object *next = obj->getNextObject();
+        if (emitted >= BRIDGE_MAX_OBJECTS)
+            break;
+
+        Player *owner = obj->getControllingPlayer();
+        Bool isOwn = (owner != nullptr && owner->getPlayerIndex() == observed);
+        if (!isOwn)
+        {
+            ObjectShroudStatus ss = obj->getShroudedStatus(observed);
+            // No cheating: SHROUDED objects are never emitted. Only CLEAR (fully
+            // visible) and FOGGED (memory of an object seen earlier) reach here.
+            if (ss == OBJECTSHROUD_CLEAR || ss == OBJECTSHROUD_FOGGED)
+            {
+                const char *seen = (ss == OBJECTSHROUD_FOGGED) ? "fogged" : "clear";
+                appendFormat(out, outSize, length, "%s", (enemyEmitted > 0) ? "," : "");
+                appendObjectFragment(out, outSize, length, obj, TRUE, seen);
+                ++enemyEmitted;
+                ++emitted;
+            }
+        }
+
+        obj = next;
+    }
+
+    appendFormat(out, outSize, length, "]");
+
+    if (emitted >= BRIDGE_MAX_OBJECTS)
+        appendFormat(out, outSize, length, ",\"truncated\":true");
+
+    appendFormat(out, outSize, length, "}");
+}
+
+void BridgeServer::buildEventsJson(const char *query, int queryLength, char *out, int outSize)
+{
+    if (out == nullptr || outSize <= 0)
+        return;
+
+    // ?since=N returns only events with a sequence greater than N. A missing or
+    // malformed value means "everything still buffered".
+    long sinceRaw = 0;
+    char value[BRIDGE_ORDER_VALUE];
+    if (queryGetValue(query, queryLength, "since", value, sizeof(value)))
+        parseLongValue(value, sinceRaw);
+
+    unsigned int newest = (m_nextEventSeq > 0) ? (m_nextEventSeq - 1) : 0;
+
+    int length = 0;
+    appendFormat(out, outSize, length,
+        "{\"tick\":%u,\"seq\":%u,\"observed\":%d,\"events\":[",
+        (TheGameLogic != nullptr) ? (unsigned int)TheGameLogic->getFrame() : 0u,
+        newest, m_observedPlayer);
+
+    // Walk the ring oldest -> newest and emit everything newer than `since`.
+    int start = (m_eventWrite - m_eventCount + BRIDGE_EVENT_CAPACITY) % BRIDGE_EVENT_CAPACITY;
+    int emitted = 0;
+    int i;
+    for (i = 0; i < m_eventCount; ++i)
+    {
+        BridgeEvent &event = m_events[(start + i) % BRIDGE_EVENT_CAPACITY];
+        if ((long)event.seq <= sinceRaw)
+            continue;
+
+        const char *kindText = "damaged";
+        if (event.kind == BRIDGE_EVENT_CREATED)
+            kindText = "created";
+        else if (event.kind == BRIDGE_EVENT_DESTROYED)
+            kindText = "destroyed";
+
+        appendFormat(out, outSize, length,
+            "%s{\"seq\":%u,\"t\":%u,\"kind\":\"%s\",\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"by\":%d}",
+            (emitted > 0) ? "," : "", event.seq, event.tick, kindText, event.id, event.type,
+            (double)event.x, (double)event.y, (double)event.hp, event.by);
+        ++emitted;
     }
 
     appendFormat(out, outSize, length, "]}");

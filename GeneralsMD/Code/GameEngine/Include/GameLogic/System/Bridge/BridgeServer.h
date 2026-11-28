@@ -11,11 +11,42 @@
 // tripping the older compilers this project still builds with.
 enum BridgeLimits
 {
-    BRIDGE_MAX_CLIENTS   = 4,     // concurrent clients we will hold
-    BRIDGE_REQUEST_LIMIT = 1024,  // max bytes of a request we accumulate
-    BRIDGE_READ_CHUNK    = 256,   // bytes read from one socket per frame
-    BRIDGE_ORDER_VALUE   = 1024,  // max bytes of a single /order query value
-    BRIDGE_MAX_ORDER_IDS = 64     // max unit ids accepted by one /order request
+    BRIDGE_MAX_CLIENTS    = 4,           // concurrent clients we will hold
+    BRIDGE_REQUEST_LIMIT  = 1024,        // max bytes of a request we accumulate
+    BRIDGE_READ_CHUNK     = 256,         // bytes read from one socket per frame
+    BRIDGE_ORDER_VALUE    = 1024,        // max bytes of a single /order query value
+    BRIDGE_MAX_ORDER_IDS  = 64,          // max unit ids accepted by one /order request
+
+    BRIDGE_CACHE_INTERVAL = 6,           // logic frames between /state cache rebuilds
+    BRIDGE_MAX_OBJECTS    = 4000,        // cap on objects emitted per /state response
+    BRIDGE_EVENT_CAPACITY = 256,         // ring buffer capacity for /events
+    BRIDGE_STATE_BYTES    = 512 * 1024,  // cached /state response body
+    BRIDGE_EVENTS_BYTES   = 64 * 1024,   // scratch buffer for a /events response body
+    BRIDGE_SEND_BUFFER    = 1024 * 1024  // SO_SNDBUF we ask for, so a large body flushes
+};
+
+// Event kinds reported by /events. Kept at namespace scope so the older
+// compilers never have to reach an enumerator nested inside a class or struct.
+enum BridgeEventKind
+{
+    BRIDGE_EVENT_CREATED   = 0,
+    BRIDGE_EVENT_DESTROYED = 1,
+    BRIDGE_EVENT_DAMAGED   = 2
+};
+
+// One recorded gameplay event. Plain C types only: this header is included
+// before the engine types exist, so it must not name Int/Real/UnsignedInt.
+struct BridgeEvent
+{
+    unsigned int seq;         // monotonic sequence number (starts at 1)
+    unsigned int tick;        // logic frame the event was observed on
+    int          kind;        // BridgeEventKind
+    int          id;          // ObjectID
+    float        x;           // last known position
+    float        y;
+    float        hp;          // last known health ratio, 0..1
+    int          by;          // player index of damage source, or -1 when unknown
+    char         type[48];    // object template name, sanitised to ASCII
 };
 
 // A small, non-blocking loopback TCP listener that exposes basic game state as
@@ -46,12 +77,40 @@ private:
     void respond(int index);
     void closeClient(int index);
     void sendAll(SOCKET socket, const char *data, int length);
+    void sendResponse(SOCKET socket, const char *status, const char *body, int bodyLength);
+
+    // Set the player whose fog of war /state and /events respect. Changing it
+    // drops the previous-frame snapshot so no stale event leaks across players.
+    void setObservedPlayer(int playerIndex);
+
+    // Rebuild the cached /state body and append the new gameplay events. Called
+    // on the BRIDGE_CACHE_INTERVAL cadence, never per frame.
+    void refreshCache();
+
     void buildStateJson(char *out, int outSize);
+    void buildEventsJson(const char *query, int queryLength, char *out, int outSize);
+    void pushEvent(int kind, int id, float x, float y, float hp, const char *type, int by, unsigned int tick);
     void handleOrder(const char *query, int queryLength, char *out, int outSize);
 
     bool   m_initialized;
     SOCKET m_listenSocket;
     Client m_clients[BRIDGE_MAX_CLIENTS];
+
+    // Cached /state body. It is rebuilt only every BRIDGE_CACHE_INTERVAL frames
+    // so the per-frame cost of the bridge is a handful of socket checks.
+    char         m_stateCache[BRIDGE_STATE_BYTES];
+    int          m_stateCacheLength;
+    unsigned int m_lastCacheFrame;
+    bool         m_cacheValid;
+    int          m_observedPlayer;          // whose fog filters own / enemy_known
+
+    // Ring buffer of gameplay events plus the scratch buffer a /events reply is
+    // assembled in (kept off the stack: a reply can be tens of kilobytes).
+    char        m_eventsBuffer[BRIDGE_EVENTS_BYTES];
+    BridgeEvent m_events[BRIDGE_EVENT_CAPACITY];
+    int         m_eventCount;               // live events, <= BRIDGE_EVENT_CAPACITY
+    int         m_eventWrite;               // next ring slot to overwrite
+    unsigned int m_nextEventSeq;            // monotonic sequence for the next event
 };
 
 extern BridgeServer *TheBridgeServer;
