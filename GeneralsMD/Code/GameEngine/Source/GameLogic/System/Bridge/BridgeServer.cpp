@@ -10,6 +10,7 @@
 #include "GameLogic/GameLogic.h"
 #include "GameLogic/Module/BodyModule.h"
 #include "GameLogic/Object.h"
+#include "GameLogic/TerrainLogic.h"
 
 #include <map>
 #include <stdarg.h>
@@ -786,6 +787,23 @@ void BridgeServer::buildStateJson(char *out, int outSize)
     }
 
     appendFormat(out, outSize, length, "]");
+
+    // ---- playable map extent, so a caller can clamp /order destinations ----
+    // getExtent() reports the playable region in world units (lo .. hi). The
+    // non-playable border strip lives only in the W3D device height map and has
+    // no cheap logic-side getter, so it is deliberately not reported rather than
+    // guessed. The key is emitted only when the terrain logic exists.
+    if (TheTerrainLogic != nullptr)
+    {
+        Region3D region;
+        region.lo.x = region.lo.y = region.lo.z = 0.0f;
+        region.hi.x = region.hi.y = region.hi.z = 0.0f;
+        TheTerrainLogic->getExtent(&region);
+
+        appendFormat(out, outSize, length,
+            ",\"map\":{\"minX\":%.2f,\"minY\":%.2f,\"maxX\":%.2f,\"maxY\":%.2f}",
+            (double)region.lo.x, (double)region.lo.y, (double)region.hi.x, (double)region.hi.y);
+    }
 
     // ---- the observed player, with money and power ----
     Player *viewer = (playerCount > 0) ? ThePlayerList->getNthPlayer(observed) : nullptr;
