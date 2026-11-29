@@ -143,6 +143,7 @@ static FunctionLexicon::TableEntry gameWinSystemTable[] =
 	{ NAMEKEY_INVALID, "DisconnectControlSystem",            (void*)DisconnectControlSystem },
 	{ NAMEKEY_INVALID, "DiplomacySystem",                    (void*)DiplomacySystem },
 	{ NAMEKEY_INVALID, "GeneralsExpPointsSystem",            (void*)GeneralsExpPointsSystem },
+	{ NAMEKEY_INVALID, "SupremePanelSystem",                 (void*)SupremePanelSystem },
 	{ NAMEKEY_INVALID, "DifficultySelectSystem",             (void*)DifficultySelectSystem },
 
 	{ NAMEKEY_INVALID, "IdleWorkerSystem",                   (void*)IdleWorkerSystem },
