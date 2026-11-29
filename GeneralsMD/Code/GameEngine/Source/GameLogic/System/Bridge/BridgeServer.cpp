@@ -96,6 +96,17 @@ namespace
     enum { BRIDGE_MAX_QUEUE_ITEMS = 16 };    // queue entries listed per producer
     enum { BRIDGE_MAX_BUILDABLE   = 1024 };  // buildable template names listed
 
+    // Capacity that one owned "house" adds to the DERIVED housing figure. This
+    // is our own model, not an engine fact -- the engine has no population or
+    // housing concept at all. It exists only so an external brain has a single
+    // growth-limit number to reason about; tune it here, in one place.
+    enum { BRIDGE_HOUSING_PER_HOUSE = 5 };
+
+    // Upper bound on one money amount accepted by k=funds / k=setfunds, so a
+    // 64-bit "long" parsed from the query can never overflow the engine's
+    // 32-bit UnsignedInt cash. Far above any real match balance.
+    enum { BRIDGE_MAX_AMOUNT = 1000000000 };
+
     // Name of a LegalBuildCode, so a caller gets the engine's own reason rather
     // than a guess. The enum order is BuildAssistant.h:86-96.
     const char *legalBuildCodeName(LegalBuildCode code)
@@ -1518,6 +1529,90 @@ void BridgeServer::pushEvent(int kind, int id, float x, float y, float hp, const
         ++m_eventCount;
 }
 
+// The engine has no "population" concept, so this is honestly derived from the
+// objects the player actually owns, and every rule is stated in the comment on
+// its counter below. It walks the live object list once, allocates nothing and
+// is bounded by the object count. It is the single source of truth shared by the
+// k=pops order and the additive /state "pops" key, so the two can never drift.
+void BridgeServer::computePops(Player *player, BridgePops &out)
+{
+    out.workers = 0;
+    out.houses = 0;
+    out.civilians = 0;
+    out.housing = 0;
+    out.idle = 0;
+    out.buildings = 0;
+    out.units = 0;
+
+    if (player == nullptr || TheGameLogic == nullptr)
+        return;
+
+    const Int playerIndex = player->getPlayerIndex();
+    Object *obj = TheGameLogic->getFirstObject();
+    while (obj != nullptr)
+    {
+        Object *next = obj->getNextObject();
+        Player *owner = obj->getControllingPlayer();
+
+        if (owner != nullptr && owner->getPlayerIndex() == playerIndex)
+        {
+            const ThingTemplate *tpl = obj->getTemplate();
+            const Bool isStructure = obj->isKindOf(KINDOF_STRUCTURE);
+
+            // Plain owned counts: a structure is a building; any other owned
+            // object that is not a transient projectile is a unit.
+            if (isStructure)
+                ++out.buildings;
+            else if (!obj->isKindOf(KINDOF_PROJECTILE))
+                ++out.units;
+
+            // workers: the engine's own "is this a dozer" test is
+            // isKindOf(KINDOF_DOZER) (BuildAssistant.cpp:88-101). The GLA Worker
+            // carries the same flag, which is why dozer and worker share it.
+            if (obj->isKindOf(KINDOF_DOZER))
+                ++out.workers;
+
+            // houses: an owned structure that is NOT in this faction's own build
+            // list. Player::canBuild (Player.cpp:2943) is the engine's per-player
+            // "could I build this" test, so a template it rejects is not part of
+            // the faction's list -- a captured, civilian or neutral structure.
+            // NOTE: canBuild also fails on unmet prerequisites or a maxed cap, so
+            // a player's OWN producer at its cap can be counted here; that limit
+            // is documented in notes/plan-economy-report.md.
+            if (isStructure && tpl != nullptr && !player->canBuild(tpl))
+                ++out.houses;
+
+            // civilians: owned infantry with no weapon, guarded by the engine's
+            // own tests so a worker (infantry + dozer) or a fighting infantry is
+            // never counted -- not KINDOF_CAN_ATTACK (Object.cpp:3383),
+            // !hasAnyWeapon() (Object.h:480), and not a dozer.
+            if (obj->isKindOf(KINDOF_INFANTRY) &&
+                !obj->isKindOf(KINDOF_CAN_ATTACK) &&
+                !obj->isKindOf(KINDOF_DOZER) &&
+                !obj->hasAnyWeapon())
+                ++out.civilians;
+
+            // idle: an owned, non-structure unit whose AI state the /state
+            // activity logic already buckets as "idle" (activityCategory above).
+            if (!isStructure)
+            {
+                AIUpdateInterface *ai = obj->getAI();
+                if (ai != nullptr)
+                {
+                    const char *category = activityCategory(ai->getAIStateType());
+                    if (category != nullptr && strcmp(category, "idle") == 0)
+                        ++out.idle;
+                }
+            }
+        }
+
+        obj = next;
+    }
+
+    // Derived capacity: OUR model, not engine truth -- one house * K slots.
+    out.housing = out.houses * BRIDGE_HOUSING_PER_HOUSE;
+}
+
 void BridgeServer::buildStateJson(char *out, int outSize)
 {
     if (out == nullptr || outSize <= 0)
@@ -1653,6 +1748,23 @@ void BridgeServer::buildStateJson(char *out, int outSize)
             }
         }
         appendFormat(out, outSize, length, "]}");
+    }
+
+    // ---- population / housing (additive "pops" key) ----
+    // The engine has no population concept; this is derived from the objects the
+    // player actually owns -- the exact same computation k=pops returns, via the
+    // shared computePops. It sits right after "war" so it reads as part of the
+    // player/war block. It is a separate bounded object walk (the player/war keys
+    // are emitted before the own/prod loops), which refreshes only every
+    // BRIDGE_CACHE_INTERVAL frames, so it adds no per-frame cost.
+    if (viewer != nullptr && live)
+    {
+        BridgePops pops;
+        computePops(viewer, pops);
+        appendFormat(out, outSize, length,
+            ",\"pops\":{\"player\":%d,\"workers\":%d,\"houses\":%d,\"civilians\":%d,\"housing\":%d,\"idle\":%d,\"buildings\":%d,\"units\":%d}",
+            (int)observed, pops.workers, pops.houses, pops.civilians, pops.housing,
+            pops.idle, pops.buildings, pops.units);
     }
 
     // ---- production queues (additive "prod" key) ----
@@ -2707,6 +2819,97 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
 
         snprintf(out, outSize, "{\"ok\":true,\"player\":%d,\"level\":%d}",
             playerIndex, (int)levelRaw);
+        return;
+    }
+
+    // ---- population / housing read (no command list) ---------------------
+    // Read-only. Every field is derived by computePops; "housing" is our own
+    // capacity model (houses * BRIDGE_HOUSING_PER_HOUSE), not engine truth.
+    if (strcmp(kindValue, "pops") == 0)
+    {
+        BridgePops pops;
+        computePops(player, pops);
+        snprintf(out, outSize,
+            "{\"ok\":true,\"player\":%d,\"workers\":%d,\"houses\":%d,\"civilians\":%d,\"housing\":%d,\"idle\":%d,\"buildings\":%d,\"units\":%d}",
+            playerIndex, pops.workers, pops.houses, pops.civilians, pops.housing,
+            pops.idle, pops.buildings, pops.units);
+        return;
+    }
+
+    // ---- money transfer: tribute / aid / buying peace --------------------
+    // Money moves p -> to. The engine exposes no Money::setCash; the established
+    // pattern is withdraw from one player and deposit into the other (Money.h:79,
+    // :80). withdraw returns the amount it actually took and never goes into
+    // debt, so the source balance is checked first and only what moved is
+    // deposited. A transfer is not economy income, so trackIncome is FALSE -- the
+    // same choice ScriptActions::doSetMoney makes (ScriptActions.cpp:4075-4076).
+    if (strcmp(kindValue, "funds") == 0)
+    {
+        long toRaw = 0;
+        if (!queryGetValue(query, queryLength, "to", value, sizeof(value)) ||
+            !parseLongValue(value, toRaw) ||
+            toRaw < 0 || toRaw >= (long)ThePlayerList->getPlayerCount())
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad player\"}");
+            return;
+        }
+
+        Player *toPlayer = ThePlayerList->getNthPlayer((Int)toRaw);
+        Money *fromMoney = player->getMoney();
+        Money *toMoney = (toPlayer != nullptr) ? toPlayer->getMoney() : nullptr;
+        if (fromMoney == nullptr || toMoney == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad player\"}");
+            return;
+        }
+
+        long amountRaw = 0;
+        if (!queryGetValue(query, queryLength, "amount", value, sizeof(value)) ||
+            !parseLongValue(value, amountRaw) ||
+            amountRaw <= 0 || amountRaw > BRIDGE_MAX_AMOUNT)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad amount\"}");
+            return;
+        }
+
+        if (fromMoney->countMoney() < (UnsignedInt)amountRaw)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"insufficient funds\"}");
+            return;
+        }
+
+        UnsignedInt moved = fromMoney->withdraw((UnsignedInt)amountRaw, FALSE);
+        toMoney->deposit(moved, FALSE, FALSE);
+        snprintf(out, outSize, "{\"ok\":true,\"from\":%d,\"to\":%d,\"amount\":%u}",
+            playerIndex, (int)toRaw, (unsigned int)moved);
+        return;
+    }
+
+    // ---- set a player's money outright (operator panel / testing) --------
+    // Reaches an exact target with the same withdraw-then-deposit technique as
+    // ScriptActions::doSetMoney (ScriptActions.cpp:4075-4076). Amount 0 is valid.
+    if (strcmp(kindValue, "setfunds") == 0)
+    {
+        long amountRaw = 0;
+        if (!queryGetValue(query, queryLength, "amount", value, sizeof(value)) ||
+            !parseLongValue(value, amountRaw) ||
+            amountRaw < 0 || amountRaw > BRIDGE_MAX_AMOUNT)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad amount\"}");
+            return;
+        }
+
+        Money *m = player->getMoney();
+        if (m == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad player\"}");
+            return;
+        }
+
+        m->withdraw(m->countMoney(), FALSE);
+        m->deposit((UnsignedInt)amountRaw, FALSE, FALSE);
+        snprintf(out, outSize, "{\"ok\":true,\"player\":%d,\"amount\":%u}",
+            playerIndex, (unsigned int)m->countMoney());
         return;
     }
 

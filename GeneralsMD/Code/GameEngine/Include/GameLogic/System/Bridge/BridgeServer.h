@@ -6,6 +6,11 @@
 // winsock2.h, which conflicts with the v1.1 header the engine already uses.
 #include <winsock.h>
 
+// Forward declaration only: computePops() takes a Player*, and this header is
+// pulled in before (or independently of) the engine's Player definition, so the
+// full class is never needed here. VC6-safe.
+class Player;
+
 // Work limits for the bridge. They live at namespace scope rather than nested
 // in the class so that the Client struct below can size its buffer without
 // tripping the older compilers this project still builds with.
@@ -51,6 +56,21 @@ struct BridgeEvent
     char         byType[48];  // attacker template name, empty when unknown
 };
 
+// The derived "population / housing" summary. The engine has no population
+// concept, so every field here is DERIVED from objects that actually exist (see
+// BridgeServer::computePops and notes/plan-economy-report.md). Plain C types
+// only, at namespace scope, so the older compilers never reach inside the class.
+struct BridgePops
+{
+    int workers;     // owned mobile builders (the engine's own KINDOF_DOZER)
+    int houses;      // owned structures that are NOT in this faction's build list
+    int civilians;   // owned infantry with no weapon and not flagged can-attack
+    int housing;     // DERIVED capacity: houses * BRIDGE_HOUSING_PER_HOUSE (our model)
+    int idle;        // owned mobile units whose AI state is categorised "idle"
+    int buildings;   // plain owned count of KINDOF_STRUCTURE objects
+    int units;       // plain owned count of non-structure, non-projectile objects
+};
+
 // A small, non-blocking loopback TCP listener that exposes basic game state as
 // JSON to external tools. It runs inside the game frame (no threads), so every
 // socket call is non-blocking and update() never waits on the network.
@@ -93,6 +113,12 @@ private:
     void buildEventsJson(const char *query, int queryLength, char *out, int outSize);
     void pushEvent(int kind, int id, float x, float y, float hp, const char *type, int by, const char *byType, unsigned int tick);
     void handleOrder(const char *query, int queryLength, char *out, int outSize);
+
+    // Fill out with the derived population / housing summary for one player.
+    // It walks the live object list once; it allocates nothing and is bounded.
+    // Shared by the k=pops order and the additive /state "pops" key so the two
+    // can never disagree.
+    void computePops(Player *player, BridgePops &out);
 
     bool   m_initialized;
     SOCKET m_listenSocket;
