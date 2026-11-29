@@ -10,8 +10,10 @@
 #include "Common/Team.h"
 #include "Common/ThingFactory.h"
 #include "Common/ThingTemplate.h"
+#include "Common/Upgrade.h"
 #include "GameLogic/Damage.h"
 #include "GameLogic/GameLogic.h"
+#include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Module/BodyModule.h"
 #include "GameLogic/Module/ProductionUpdate.h"
 #include "GameLogic/Object.h"
@@ -85,6 +87,13 @@ namespace
     // Upper bound on how many objects one radius action (heal/destroy/own) may
     // touch in a single request.
     enum { BRIDGE_MAX_TARGETS = 256 };
+
+    // Upper bounds on the additive /state sections, so the reply body stays
+    // bounded no matter how large the match grows.
+    enum { BRIDGE_MAX_UPGRADES    = 256 };   // completed upgrades listed per player
+    enum { BRIDGE_MAX_PRODUCERS   = 128 };   // producer objects listed under "prod"
+    enum { BRIDGE_MAX_QUEUE_ITEMS = 16 };    // queue entries listed per producer
+    enum { BRIDGE_MAX_BUILDABLE   = 1024 };  // buildable template names listed
 
     // Name of a LegalBuildCode, so a caller gets the engine's own reason rather
     // than a guess. The enum order is BuildAssistant.h:86-96.
@@ -309,6 +318,108 @@ namespace
         return health / maxHealth;
     }
 
+    // ---- unit activity ------------------------------------------------------
+    // A short, stable category for an AI state (AIStateMachine.h:58). It returns
+    // nullptr for any state we are not willing to categorise, so the caller
+    // emits the raw enum name instead of guessing a bucket.
+    const char *activityCategory(AIStateType state)
+    {
+        switch (state)
+        {
+        case AI_IDLE:
+        case AI_WAIT:                                        return "idle";
+
+        case AI_MOVE_TO:
+        case AI_FOLLOW_WAYPOINT_PATH_AS_TEAM:
+        case AI_FOLLOW_WAYPOINT_PATH_AS_INDIVIDUALS:
+        case AI_FOLLOW_WAYPOINT_PATH_AS_TEAM_EXACT:
+        case AI_FOLLOW_WAYPOINT_PATH_AS_INDIVIDUALS_EXACT:
+        case AI_FOLLOW_PATH:
+        case AI_FOLLOW_EXITPRODUCTION_PATH:
+        case AI_MOVE_OUT_OF_THE_WAY:
+        case AI_MOVE_AND_TIGHTEN:
+        case AI_ATTACK_MOVE_TO:
+        case AI_ATTACKFOLLOW_WAYPOINT_PATH_AS_INDIVIDUALS:
+        case AI_ATTACKFOLLOW_WAYPOINT_PATH_AS_TEAM:
+        case AI_MOVE_AWAY_FROM_REPULSORS:
+        case AI_WANDER:
+        case AI_WANDER_IN_PLACE:
+        case AI_PANIC:                                       return "moving";
+
+        case AI_ATTACK_POSITION:
+        case AI_ATTACK_OBJECT:
+        case AI_FORCE_ATTACK_OBJECT:
+        case AI_ATTACK_AND_FOLLOW_OBJECT:
+        case AI_ATTACK_SQUAD:
+        case AI_ATTACK_AREA:
+        case AI_GUARD_RETALIATE:                             return "attacking";
+
+        case AI_GUARD:
+        case AI_GUARD_TUNNEL_NETWORK:                        return "guarding";
+
+        case AI_HUNT:                                        return "hunting";
+        case AI_DEAD:                                        return "dead";
+        case AI_BUSY:                                        return "busy";
+
+        default:                                             return nullptr;
+        }
+    }
+
+    // The raw AIStateType identifier, used when no category is asserted. Every
+    // enumerator is listed so the fallback is the engine's own name, never a
+    // made-up bucket.
+    const char *aiStateTypeRawName(AIStateType state)
+    {
+        switch (state)
+        {
+        case AI_IDLE:                                        return "AI_IDLE";
+        case AI_MOVE_TO:                                     return "AI_MOVE_TO";
+        case AI_FOLLOW_WAYPOINT_PATH_AS_TEAM:                return "AI_FOLLOW_WAYPOINT_PATH_AS_TEAM";
+        case AI_FOLLOW_WAYPOINT_PATH_AS_INDIVIDUALS:         return "AI_FOLLOW_WAYPOINT_PATH_AS_INDIVIDUALS";
+        case AI_FOLLOW_WAYPOINT_PATH_AS_TEAM_EXACT:          return "AI_FOLLOW_WAYPOINT_PATH_AS_TEAM_EXACT";
+        case AI_FOLLOW_WAYPOINT_PATH_AS_INDIVIDUALS_EXACT:   return "AI_FOLLOW_WAYPOINT_PATH_AS_INDIVIDUALS_EXACT";
+        case AI_FOLLOW_PATH:                                 return "AI_FOLLOW_PATH";
+        case AI_FOLLOW_EXITPRODUCTION_PATH:                  return "AI_FOLLOW_EXITPRODUCTION_PATH";
+        case AI_WAIT:                                        return "AI_WAIT";
+        case AI_ATTACK_POSITION:                             return "AI_ATTACK_POSITION";
+        case AI_ATTACK_OBJECT:                               return "AI_ATTACK_OBJECT";
+        case AI_FORCE_ATTACK_OBJECT:                         return "AI_FORCE_ATTACK_OBJECT";
+        case AI_ATTACK_AND_FOLLOW_OBJECT:                    return "AI_ATTACK_AND_FOLLOW_OBJECT";
+        case AI_DEAD:                                        return "AI_DEAD";
+        case AI_DOCK:                                        return "AI_DOCK";
+        case AI_ENTER:                                       return "AI_ENTER";
+        case AI_GUARD:                                       return "AI_GUARD";
+        case AI_HUNT:                                        return "AI_HUNT";
+        case AI_WANDER:                                      return "AI_WANDER";
+        case AI_PANIC:                                       return "AI_PANIC";
+        case AI_ATTACK_SQUAD:                                return "AI_ATTACK_SQUAD";
+        case AI_GUARD_TUNNEL_NETWORK:                        return "AI_GUARD_TUNNEL_NETWORK";
+        case AI_GET_REPAIRED:                                return "AI_GET_REPAIRED";
+        case AI_MOVE_OUT_OF_THE_WAY:                         return "AI_MOVE_OUT_OF_THE_WAY";
+        case AI_MOVE_AND_TIGHTEN:                            return "AI_MOVE_AND_TIGHTEN";
+        case AI_MOVE_AND_EVACUATE:                           return "AI_MOVE_AND_EVACUATE";
+        case AI_MOVE_AND_EVACUATE_AND_EXIT:                  return "AI_MOVE_AND_EVACUATE_AND_EXIT";
+        case AI_MOVE_AND_DELETE:                             return "AI_MOVE_AND_DELETE";
+        case AI_ATTACK_AREA:                                 return "AI_ATTACK_AREA";
+        case AI_HACK_INTERNET:                               return "AI_HACK_INTERNET";
+        case AI_ATTACK_MOVE_TO:                              return "AI_ATTACK_MOVE_TO";
+        case AI_ATTACKFOLLOW_WAYPOINT_PATH_AS_INDIVIDUALS:   return "AI_ATTACKFOLLOW_WAYPOINT_PATH_AS_INDIVIDUALS";
+        case AI_ATTACKFOLLOW_WAYPOINT_PATH_AS_TEAM:          return "AI_ATTACKFOLLOW_WAYPOINT_PATH_AS_TEAM";
+        case AI_FACE_OBJECT:                                 return "AI_FACE_OBJECT";
+        case AI_FACE_POSITION:                               return "AI_FACE_POSITION";
+        case AI_RAPPEL_INTO:                                 return "AI_RAPPEL_INTO";
+        case AI_COMBATDROP:                                  return "AI_COMBATDROP";
+        case AI_EXIT:                                        return "AI_EXIT";
+        case AI_PICK_UP_CRATE:                               return "AI_PICK_UP_CRATE";
+        case AI_MOVE_AWAY_FROM_REPULSORS:                    return "AI_MOVE_AWAY_FROM_REPULSORS";
+        case AI_WANDER_IN_PLACE:                             return "AI_WANDER_IN_PLACE";
+        case AI_BUSY:                                        return "AI_BUSY";
+        case AI_EXIT_INSTANTLY:                              return "AI_EXIT_INSTANTLY";
+        case AI_GUARD_RETALIATE:                             return "AI_GUARD_RETALIATE";
+        default:                                             return "AI_UNKNOWN";
+        }
+    }
+
     // Append one object as a JSON fragment. withSeen adds the fog qualifier that
     // enemy_known entries carry; own entries omit it.
     void appendObjectFragment(char *out, int outSize, int &length, Object *obj, Bool withSeen, const char *seen)
@@ -336,18 +447,47 @@ namespace
         const ThingTemplate *tpl = obj->getTemplate();
         sanitizeName((tpl != nullptr) ? tpl->getName().str() : "", typeName, (int)sizeof(typeName));
 
+        // Veterancy: the engine's own level (Object.h:238), a small integer with
+        // 0=REGULAR, 1=VETERAN, 2=ELITE, 3=HEROIC (GameCommon.h:197).
+        int veterancy = (int)obj->getVeterancyLevel();
+
+        // Activity: derived from the object's AI state machine (AIUpdate.h:377,
+        // AIStateMachine.h:58). "none" when the object has no AI; otherwise a
+        // short category, or the raw enum name when no category is asserted.
+        // A live AI always owns a state machine (AIUpdate.cpp:620-631), so the
+        // state is read whenever the AI interface exists -- the same assumption
+        // the engine's own AI code makes.
+        AIUpdateInterface *ai = obj->getAI();
+        const char *activity = "none";
+        if (ai != nullptr)
+        {
+            AIStateType state = ai->getAIStateType();
+            const char *category = activityCategory(state);
+            activity = (category != nullptr) ? category : aiStateTypeRawName(state);
+        }
+
+        // Current attack target (AIUpdate.h:536): present only when the AI holds
+        // a live victim, so an idle/guarding unit carries no "tgt" key.
+        int targetID = -1;
+        if (ai != nullptr)
+        {
+            Object *victim = ai->getCurrentVictim();
+            if (victim != nullptr)
+                targetID = (int)victim->getID();
+        }
+
+        appendFormat(out, outSize, length,
+            "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"k\":\"%s\",\"v\":%d,\"act\":\"%s\"",
+            (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, kind,
+            veterancy, activity);
+
+        if (targetID >= 0)
+            appendFormat(out, outSize, length, ",\"tgt\":%d", targetID);
+
         if (withSeen)
-        {
-            appendFormat(out, outSize, length,
-                "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"k\":\"%s\",\"seen\":\"%s\"}",
-                (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, kind, seen);
-        }
+            appendFormat(out, outSize, length, ",\"seen\":\"%s\"}", seen);
         else
-        {
-            appendFormat(out, outSize, length,
-                "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"k\":\"%s\"}",
-                (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, kind);
-        }
+            appendFormat(out, outSize, length, "}");
     }
 
     // Copy the value of one "key=value" pair out of a bounded query string
@@ -1235,6 +1375,144 @@ void BridgeServer::buildStateJson(char *out, int outSize)
     appendFormat(out, outSize, length,
         ",\"player\":{\"index\":%d,\"money\":%u,\"power\":{\"produced\":%d,\"consumed\":%d}}",
         (int)observed, viewerMoney, produced, consumed);
+
+    // ---- the observed player's war-state (additive "war" key) ----
+    // Income, unit count, rank / promotion points and completed upgrades, all
+    // read straight from the engine. A value the engine does not expose is the
+    // string "unavailable", never a guessed number.
+    Bool live = (TheGameLogic->isInGame() && !TheGameLogic->isInShellGame());
+    if (viewer != nullptr && live)
+    {
+        // Money::getCashPerMinute() (Money.h:84): rolling income over the last
+        // 60 logic seconds, tracked by Money::deposit (Money.cpp:120).
+        unsigned int income = 0;
+        if (viewer->getMoney() != nullptr)
+            income = viewer->getMoney()->getCashPerMinute();
+
+        // The engine has no per-player unit cap (no such member on Player or
+        // GlobalData), so the cap is "unavailable". The count uses the engine's
+        // own observer definition: score objects that are not structures
+        // (ControlBarObserver.cpp:349-352).
+        KindOfMaskType unitSet;
+        KindOfMaskType unitClear;
+        unitSet.set(KINDOF_SCORE);
+        unitClear.set(KINDOF_STRUCTURE);
+        int unitCount = viewer->countObjects(unitSet, unitClear);
+
+        appendFormat(out, outSize, length,
+            ",\"war\":{\"income\":%u,\"incomeUnit\":\"cash_per_minute\",\"unitCap\":\"unavailable\",\"unitCount\":%d,\"rank\":%d,\"points\":%d,\"sci\":%d,\"upgrades\":[",
+            (unsigned int)income, unitCount,
+            (int)viewer->getRankLevel(), (int)viewer->getSkillPoints(),
+            (int)viewer->getSciencePurchasePoints());
+
+        // Completed player-level upgrades: walk the upgrade catalogue and keep
+        // the ones Player::hasUpgradeComplete already satisfies (Player.h:313).
+        int upEmitted = 0;
+        if (TheUpgradeCenter != nullptr)
+        {
+            UpgradeTemplate *upg = TheUpgradeCenter->firstUpgradeTemplate();
+            while (upg != nullptr && upEmitted < BRIDGE_MAX_UPGRADES)
+            {
+                UpgradeTemplate *nextUpg = upg->friend_getNext();
+                if (viewer->hasUpgradeComplete(upg))
+                {
+                    char upgradeName[48];
+                    sanitizeName(upg->getUpgradeName().str(), upgradeName, (int)sizeof(upgradeName));
+                    appendFormat(out, outSize, length, "%s\"%s\"", (upEmitted > 0) ? "," : "", upgradeName);
+                    ++upEmitted;
+                }
+                upg = nextUpg;
+            }
+        }
+        appendFormat(out, outSize, length, "]}");
+    }
+
+    // ---- production queues (additive "prod" key) ----
+    // For each owned producer with a non-empty queue: its object id, then per
+    // queue entry the template name, the remaining count, and percent complete
+    // 0..100 (ProductionUpdate.h:72-87 ProductionEntry, ProductionUpdate.h:166).
+    if (viewer != nullptr && live)
+    {
+        appendFormat(out, outSize, length, ",\"prod\":[");
+        int prodEmitted = 0;
+        Object *prodObj = TheGameLogic->getFirstObject();
+        while (prodObj != nullptr && prodEmitted < BRIDGE_MAX_PRODUCERS)
+        {
+            Object *nextProd = prodObj->getNextObject();
+            Player *prodOwner = prodObj->getControllingPlayer();
+            if (prodOwner != nullptr && prodOwner->getPlayerIndex() == observed)
+            {
+                ProductionUpdateInterface *pu = prodObj->getProductionUpdateInterface();
+                if (pu != nullptr && pu->getProductionCount() > 0)
+                {
+                    appendFormat(out, outSize, length, "%s{\"id\":%d,\"q\":[",
+                        (prodEmitted > 0) ? "," : "", (int)prodObj->getID());
+
+                    int qn = 0;
+                    const ProductionEntry *entry = pu->firstProduction();
+                    while (entry != nullptr && qn < BRIDGE_MAX_QUEUE_ITEMS)
+                    {
+                        const ProductionEntry *nextEntry = pu->nextProduction(entry);
+
+                        char itemName[48];
+                        if (entry->getProductionType() == PRODUCTION_UPGRADE)
+                        {
+                            const UpgradeTemplate *upgrade = entry->getProductionUpgrade();
+                            sanitizeName((upgrade != nullptr) ? upgrade->getUpgradeName().str() : "",
+                                itemName, (int)sizeof(itemName));
+                        }
+                        else
+                        {
+                            const ThingTemplate *item = entry->getProductionObject();
+                            sanitizeName((item != nullptr) ? item->getName().str() : "",
+                                itemName, (int)sizeof(itemName));
+                        }
+
+                        appendFormat(out, outSize, length,
+                            "%s{\"tt\":\"%s\",\"n\":%d,\"pc\":%.1f}",
+                            (qn > 0) ? "," : "", itemName,
+                            (int)entry->getProductionQuantityRemaining(),
+                            (double)entry->getPercentComplete());
+
+                        ++qn;
+                        entry = nextEntry;
+                    }
+
+                    appendFormat(out, outSize, length, "]}");
+                    ++prodEmitted;
+                }
+            }
+            prodObj = nextProd;
+        }
+        appendFormat(out, outSize, length, "]");
+    }
+
+    // ---- what the observed player may build right now (additive "buildable") ----
+    // Every ThingTemplate the player's own prereq check accepts
+    // (Player::canBuild, Player.h:267). This is player-level: it does not account
+    // for a specific builder or a build spot; those stay with the canbuild /
+    // bestspot /order kinds.
+    if (viewer != nullptr && live && TheThingFactory != nullptr)
+    {
+        appendFormat(out, outSize, length, ",\"buildable\":[");
+        int buildEmitted = 0;
+        const ThingTemplate *btpl = TheThingFactory->firstTemplate();
+        while (btpl != nullptr && buildEmitted < BRIDGE_MAX_BUILDABLE)
+        {
+            const ThingTemplate *nextBtpl = btpl->friend_getNextTemplate();
+            if (viewer->canBuild(btpl))
+            {
+                char buildName[48];
+                sanitizeName(btpl->getName().str(), buildName, (int)sizeof(buildName));
+                appendFormat(out, outSize, length, "%s\"%s\"", (buildEmitted > 0) ? "," : "", buildName);
+                ++buildEmitted;
+            }
+            btpl = nextBtpl;
+        }
+        appendFormat(out, outSize, length, "]");
+        if (buildEmitted >= BRIDGE_MAX_BUILDABLE)
+            appendFormat(out, outSize, length, ",\"buildableTruncated\":true");
+    }
 
     // ---- own objects, then the enemy objects the viewer may know about ----
     // One shared budget bounds the total number of objects in the reply.
