@@ -104,6 +104,17 @@ static const Real DRAWABLE_OVERSCAN = 75.0f;  ///< 3D world coords of how much t
 
 constexpr const Real NearZ = MAP_XY_FACTOR; ///< Set the near to MAP_XY_FACTOR. Improves z buffer resolution.
 
+// TheSuperHackers @tweak Raise the player tactical camera off the ground.
+//
+// The camera distance towards the ground is derived from the map setting
+// MaxCameraHeight (GlobalData::m_maxCameraHeight, shipped as 310 in the retail
+// INI) and the camera starts fully zoomed out, so the start height and the
+// zoom-out limit are the same value. Scaling both the camera distance
+// (getCameraOffsetZ) and the height limit (setDefaultView) by the same factor
+// lifts the whole view without changing the zoomed-in (min height) framing.
+// Set to 1.0f to restore the retail camera.
+constexpr const Real TACTICAL_CAMERA_HEIGHT_SCALE = 1.35f;
+
 //-------------------------------------------------------------------------------------------------
 // Normalizes angle to +- PI.
 //-------------------------------------------------------------------------------------------------
@@ -669,7 +680,7 @@ Real W3DView::getCameraOffsetZ() const
 	}
 #endif
 
-	return m_pos.z + TheGlobalData->m_maxCameraHeight;
+	return m_pos.z + TheGlobalData->m_maxCameraHeight * TACTICAL_CAMERA_HEIGHT_SCALE;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -2233,7 +2244,7 @@ void W3DView::setDefaultView(Real pitch, Real angle, Real maxHeight)
 	// MDC - we no longer want to rotate maps (design made all of them right to begin with)
 	//	m_defaultAngle = angle * WWMATH_PI/180.0f;
 	setDefaultPitch(pitch);
-	m_maxHeightAboveGround = TheGlobalData->m_maxCameraHeight*maxHeight;
+	m_maxHeightAboveGround = TheGlobalData->m_maxCameraHeight * maxHeight * TACTICAL_CAMERA_HEIGHT_SCALE;
 	if (m_minHeightAboveGround > m_maxHeightAboveGround)
 		m_maxHeightAboveGround = m_minHeightAboveGround;
 }

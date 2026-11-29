@@ -38,7 +38,13 @@ enum ScreenEdgeScrollMode_ CPP_11(: ScreenEdgeScrollMode)
 	ScreenEdgeScrollMode_EnabledInWindowedApp = 1<<0, // Scroll when touching the edge while the app is windowed
 	ScreenEdgeScrollMode_EnabledInFullscreenApp = 1<<1, // Scroll when touching the edge while the app is fullscreen
 
-	ScreenEdgeScrollMode_Default = ScreenEdgeScrollMode_EnabledInFullscreenApp, // Default based on original game behavior
+	// TheSuperHackers @tweak Edge scrolling is enabled in both windowed and
+	// fullscreen modes by default. The original game only scrolled in fullscreen;
+	// enabling it while windowed too makes the behaviour match what players expect
+	// when running the game in a window.
+	ScreenEdgeScrollMode_Default =
+		ScreenEdgeScrollMode_EnabledInWindowedApp |
+		ScreenEdgeScrollMode_EnabledInFullscreenApp, // Default
 };
 
 //-----------------------------------------------------------------------------
