@@ -477,12 +477,25 @@ namespace
                 targetID = (int)victim->getID();
         }
 
-        appendFormat(out, outSize, length,
-            "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"k\":\"%s\",\"v\":%d,\"act\":\"%s\"",
-            (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, kind,
-            veterancy, activity);
+        // Fog rule: a "fogged" entry is an object the observed player saw before
+        // but cannot see now. Reporting its *current* activity or attack target
+        // would tell the player what an invisible enemy is doing right now, so
+        // those two live fields are emitted only when the entry is "clear" (or
+        // for the player's own objects, which are always fully visible). This is
+        // the operator's hard "never see through fog" rule.
+        Bool includeLive = TRUE;
+        if (withSeen && (seen == nullptr || strcmp(seen, "clear") != 0))
+            includeLive = FALSE;
 
-        if (targetID >= 0)
+        appendFormat(out, outSize, length,
+            "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"k\":\"%s\",\"v\":%d",
+            (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, kind,
+            veterancy);
+
+        if (includeLive)
+            appendFormat(out, outSize, length, ",\"act\":\"%s\"", activity);
+
+        if (includeLive && targetID >= 0)
             appendFormat(out, outSize, length, ",\"tgt\":%d", targetID);
 
         if (withSeen)
@@ -904,6 +917,56 @@ namespace
             slot = (slot + 1) & mask;
         }
         return FALSE;
+    }
+
+    // ========================================================================
+    // AI CONTROL -- silence / restore a player's built-in skirmish AI
+    // ========================================================================
+    // The engine creates one AIPlayer per computer-controlled player and keeps
+    // it in Player::m_ai, built only by Player::setPlayerType (Player.cpp:738-755)
+    // and torn down by Player::deletePlayerAI (Player.cpp:773-777). m_ai is
+    // private with no public accessor, so presence is inferred honestly: a
+    // skirmish AI is definitely present when isSkirmishAIPlayer() is true;
+    // otherwise a PLAYER_COMPUTER still owns the engine's AI unless the bridge
+    // itself removed it. These tables are reset when a match reloads (the logic
+    // frame runs backwards), exactly like the espionage tables, so a stale
+    // "removed" record never outlives its match.
+    int     s_bridgeAiRemoved[BRIDGE_ESPIONAGE_MAX_PLAYERS];	// 1 = bridge deleted this player's AI
+    int     s_bridgeAiWasSkirmish[BRIDGE_ESPIONAGE_MAX_PLAYERS];	// kind captured at removal (0/1)
+    Bool    s_bridgeAiKnown[BRIDGE_ESPIONAGE_MAX_PLAYERS];		// TRUE once wasSkirmish was recorded
+    unsigned int s_bridgeAiFrame = BRIDGE_NO_FRAME;
+
+    void bridgeAiResetIfNeeded(unsigned int frame)
+    {
+        if (s_bridgeAiFrame != BRIDGE_NO_FRAME && frame < s_bridgeAiFrame)
+        {
+            int i;
+            for (i = 0; i < BRIDGE_ESPIONAGE_MAX_PLAYERS; ++i)
+            {
+                s_bridgeAiRemoved[i] = 0;
+                s_bridgeAiWasSkirmish[i] = 0;
+                s_bridgeAiKnown[i] = FALSE;
+            }
+        }
+        s_bridgeAiFrame = frame;
+    }
+
+    // TRUE when the player still owns a live engine AIPlayer. A skirmish AI is a
+    // definitive yes; a computer player the bridge has not silenced is assumed
+    // to still carry the engine's default AI (it is created along with the
+    // player by setPlayerType). A human player never has one.
+    Bool playerHasAI(Player *p, int playerIndex)
+    {
+        if (p == nullptr)
+            return FALSE;
+        if (p->isSkirmishAIPlayer())
+            return TRUE;
+        if (p->getPlayerType() != PLAYER_COMPUTER)
+            return FALSE;
+        if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS &&
+            s_bridgeAiRemoved[playerIndex])
+            return FALSE;
+        return TRUE;
     }
 }
 
@@ -1894,6 +1957,95 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
         return;
     }
 
+    // ---- AI control: silence / restore a player's built-in skirmish AI ----
+    // These act on the player's owned AIPlayer directly (Player.cpp:738/773);
+    // they carry no command list and no unit ids. The bridge records what it did
+    // so a repeated request answers honestly instead of claiming a second
+    // removal. The engine creates m_ai only for PLAYER_COMPUTER, so silencing it
+    // does not touch teams, scripts, superweapons or base defence (none of those
+    // live inside AIPlayer -- notes/ai-capabilities.md section 12).
+    bridgeAiResetIfNeeded(TheGameLogic->getFrame());
+
+    if (strcmp(kindValue, "noai") == 0)
+    {
+        if (playerHasAI(player, playerIndex))
+        {
+            // Capture the kind before deleting it, so k=ai can rebuild the same
+            // one through setPlayerType (Player.cpp:745-753).
+            if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS)
+            {
+                s_bridgeAiWasSkirmish[playerIndex] = player->isSkirmishAIPlayer() ? 1 : 0;
+                s_bridgeAiKnown[playerIndex] = TRUE;
+            }
+
+            player->deletePlayerAI();	// deleteInstance(m_ai); m_ai = nullptr; -- Player.cpp:773-777
+            if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS)
+                s_bridgeAiRemoved[playerIndex] = 1;
+
+            snprintf(out, outSize, "{\"ok\":true,\"player\":%d,\"ai\":\"removed\"}", playerIndex);
+        }
+        else
+        {
+            // Nothing to remove: a human player, or the bridge already silenced it.
+            snprintf(out, outSize, "{\"ok\":true,\"player\":%d,\"ai\":\"none\"}", playerIndex);
+        }
+        return;
+    }
+
+    if (strcmp(kindValue, "ai") == 0)
+    {
+        // The optional difficulty is validated but the engine exposes no public
+        // per-player setter for an existing AI: AIPlayer::setAIDifficulty is
+        // public (AIPlayer.h:192) yet Player::m_ai is private with no public
+        // accessor, and Player::setPlayerType takes no difficulty. So the AI is
+        // rebuilt at the engine default -- TheScriptEngine's global difficulty
+        // (AIPlayer.cpp:99 sets m_difficulty that way) -- and the reply says so
+        // rather than pretending a requested level was applied.
+        if (queryGetValue(query, queryLength, "difficulty", value, sizeof(value)))
+        {
+            if (value[0] != 0 &&
+                strcmp(value, "easy") != 0 && strcmp(value, "normal") != 0 &&
+                strcmp(value, "hard") != 0 && strcmp(value, "brutal") != 0)
+            {
+                snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad difficulty\"}");
+                return;
+            }
+        }
+
+        if (playerHasAI(player, playerIndex))
+        {
+            // Already has an engine AI; leave it untouched (idempotent) and say so.
+            snprintf(out, outSize,
+                "{\"ok\":true,\"player\":%d,\"ai\":\"present\",\"difficulty\":\"engine-default\"}",
+                playerIndex);
+            return;
+        }
+
+        // Rebuild it. Use the recorded kind when the bridge removed it before;
+        // otherwise (a human slot handed to the computer) default to a skirmish
+        // AI, which is the kind skirmish matches use and which also skips
+        // setPlayerType's TheAI dereference on its non-skirmish branch
+        // (Player.cpp:747).
+        Bool skirmish = TRUE;
+        if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS &&
+            s_bridgeAiKnown[playerIndex])
+            skirmish = s_bridgeAiWasSkirmish[playerIndex] ? TRUE : FALSE;
+
+        player->setPlayerType(PLAYER_COMPUTER, skirmish);
+
+        if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS)
+        {
+            s_bridgeAiRemoved[playerIndex] = 0;
+            s_bridgeAiWasSkirmish[playerIndex] = skirmish ? 1 : 0;
+            s_bridgeAiKnown[playerIndex] = TRUE;
+        }
+
+        snprintf(out, outSize,
+            "{\"ok\":true,\"player\":%d,\"ai\":\"created\",\"difficulty\":\"engine-default\"}",
+            playerIndex);
+        return;
+    }
+
     // ---- direct-power endpoints (no command list) ------------------------
     // These act on the logic directly (single-player only, like every MSG_DO_*
     // path here) and reply from the logic, never from a stale cached value.
@@ -2449,6 +2601,22 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
             power = (Int)powerRaw;
         }
 
+        // Default is strict: a sweep reveals only the spies it actually found.
+        // Listing every candidate (with found:false) exposes the id and type of
+        // spies that were NOT found, which leaks "an enemy spy is near". Pass
+        // strict=0 to get that verbose listing back, for debugging only.
+        Bool verbose = FALSE;
+        if (queryGetValue(query, queryLength, "strict", value, sizeof(value)))
+        {
+            long strictRaw = 1;
+            if (!parseLongValue(value, strictRaw))
+            {
+                snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad strict\"}");
+                return;
+            }
+            verbose = (strictRaw == 0) ? TRUE : FALSE;
+        }
+
         const unsigned int tick = TheGameLogic->getFrame();
         const Real radiusSq = sweepRadius * sweepRadius;
 
@@ -2457,8 +2625,9 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
         int foundCount = 0;
         int emitted = 0;
         appendFormat(out, outSize, length,
-            "{\"ok\":true,\"x\":%.2f,\"y\":%.2f,\"r\":%.2f,\"power\":%d,\"spies\":[",
-            (double)centerX, (double)centerY, (double)sweepRadius, power);
+            "{\"ok\":true,\"x\":%.2f,\"y\":%.2f,\"r\":%.2f,\"power\":%d,\"verbose\":%s,\"spies\":[",
+            (double)centerX, (double)centerY, (double)sweepRadius, power,
+            verbose ? "true" : "false");
 
         int i;
         for (i = 0; i < BRIDGE_ESPIONAGE_MAX_SPIES; ++i)
@@ -2495,17 +2664,25 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
             unsigned int roll = espionageHash(tick, (unsigned int)playerIndex, (unsigned int)rec.id, mixed) % 100u;
             Bool found = ((int)roll < chance) ? TRUE : FALSE;
 
-            appendFormat(out, outSize, length, "%s{\"id\":%d,\"type\":\"%s\",\"found\":%s",
-                (emitted > 0) ? "," : "", (int)rec.id, typeName, found ? "true" : "false");
-
             if (found)
-            {
-                // Position is only revealed for a spy the sweep actually found.
-                appendFormat(out, outSize, length, ",\"x\":%.2f,\"y\":%.2f", (double)pos->x, (double)pos->y);
                 ++foundCount;
+
+            // Strict (the default) emits a found spy only. The verbose listing a
+            // caller asks for with strict=0 also emits the candidates that were
+            // NOT found, purely for debugging.
+            if (verbose || found)
+            {
+                appendFormat(out, outSize, length, "%s{\"id\":%d,\"type\":\"%s\",\"found\":%s",
+                    (emitted > 0) ? "," : "", (int)rec.id, typeName, found ? "true" : "false");
+
+                if (found)
+                {
+                    // Position is only revealed for a spy the sweep actually found.
+                    appendFormat(out, outSize, length, ",\"x\":%.2f,\"y\":%.2f", (double)pos->x, (double)pos->y);
+                }
+                appendFormat(out, outSize, length, "}");
+                ++emitted;
             }
-            appendFormat(out, outSize, length, "}");
-            ++emitted;
         }
 
         appendFormat(out, outSize, length, "],\"searched\":%d,\"found\":%d}", searched, foundCount);
