@@ -35,6 +35,7 @@
 #include "Common/Money.h"
 #include "Common/Player.h"
 #include "Common/ThingTemplate.h"
+#include "GameClient/GameText.h"
 #include "GameClient/InGameUI.h"
 #include "GameLogic/AIPathfind.h"
 #include "GameLogic/Locomotor.h"
@@ -684,7 +685,7 @@ Object *POWTruckAIUpdate::findBestTarget()
 		{
 
 			// we must be able to pathfind to this target
-			if( TheAI->pathfinder()->quickDoesPathExist( ai->getLocomotorSet(),
+			if( TheAI->pathfinder()->clientSafeQuickDoesPathExist( ai->getLocomotorSet(),
 																							us->getPosition(),
 																							other->getPosition() ) == TRUE )
 			{

@@ -167,7 +167,8 @@ UpdateSleepTime PropagandaCenterBehavior::update()
 						ai->setSurrendered( nullptr, FALSE );
 
 					// add this object to our brainwashed list if we're not already in it
-					for( BrainwashedIDListIterator it = m_brainwashedList.begin();
+					BrainwashedIDListIterator it;
+					for( it = m_brainwashedList.begin();
 							 it != m_brainwashedList.end(); ++it )
 						if( *it == brainwashingSubject->getID() )
 							break;  // exit for
