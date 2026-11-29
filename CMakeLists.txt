@@ -37,6 +37,15 @@ include(cmake/config-vcpkg.cmake)
 # Top level project, doesn't really affect anything.
 project(genzh LANGUAGES C CXX)
 
+# Generals Minds: re-enable the surrender / POW / prison / propaganda systems.
+# The engine ships full implementations of PrisonBehavior, PrisonDockUpdate,
+# POWTruckBehavior, POWTruckAIUpdate and PropagandaCenterBehavior, but every
+# one of them is wrapped in "#ifdef ALLOW_SURRENDER" and the macro is defined
+# nowhere in this tree, so the code is excluded from the build. Defining it here
+# (a build flag only -- no source file is touched) brings those systems back.
+# Remove this line to get the stock behaviour back.
+add_compile_definitions(ALLOW_SURRENDER)
+
 # This file handles extra settings wanted/needed for different compilers.
 include(cmake/compilers.cmake)
 
