@@ -50,6 +50,7 @@
 #include "GameClient/DebugDisplay.h"	// for AudioDebugDisplay
 #include "GameClient/GameText.h"
 #include "GameClient/MetaEvent.h"
+#include "GameClient/SupremePanel.h"
 
 #include "GameLogic/GameLogic.h" // for TheGameLogic->getFrame()
 
@@ -602,6 +603,18 @@ void MetaEventTranslator::onKeyPressed(GameMessageDisposition &disp, Int systemK
 {
 	// TheSuperHackers @info The regular key handler only triggers events when the mapped key is pressed,
 	// not when the modifier (CTRL, ALT, SHIFT) is pressed, unless the key is MK_NONE.
+
+	// Supreme Commander panel: plain F12 toggles the in-game operator panel.
+	// F12 on its own is unmapped (only Ctrl+F12 belongs to DEMO_TOGGLE_GREEN_VIEW),
+	// so we handle it here directly rather than adding a new GameMessage type.
+	if (keyType == MK_F12 && keyModState == NONE)
+	{
+		if ((systemKeyState & KEY_STATE_DOWN) && !(systemKeyState & KEY_STATE_AUTOREPEAT))
+			SupremePanelToggle();
+
+		disp = DESTROY_MESSAGE;	// swallow F12 so it never reaches a focused control
+		return;
+	}
 
 	for (const MetaMapRec *map = TheMetaMap->getFirstMetaMapRec(); map; map = map->m_next)
 	{

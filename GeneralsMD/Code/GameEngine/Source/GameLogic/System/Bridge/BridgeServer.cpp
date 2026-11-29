@@ -16,6 +16,7 @@
 #include "GameLogic/Module/AIUpdate.h"
 #include "GameLogic/Module/BodyModule.h"
 #include "GameLogic/Module/ProductionUpdate.h"
+#include "GameLogic/Module/StealthUpdate.h"
 #include "GameLogic/Object.h"
 #include "GameLogic/PartitionManager.h"
 #include "GameLogic/TerrainLogic.h"
@@ -476,12 +477,25 @@ namespace
                 targetID = (int)victim->getID();
         }
 
-        appendFormat(out, outSize, length,
-            "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"k\":\"%s\",\"v\":%d,\"act\":\"%s\"",
-            (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, kind,
-            veterancy, activity);
+        // Fog rule: a "fogged" entry is an object the observed player saw before
+        // but cannot see now. Reporting its *current* activity or attack target
+        // would tell the player what an invisible enemy is doing right now, so
+        // those two live fields are emitted only when the entry is "clear" (or
+        // for the player's own objects, which are always fully visible). This is
+        // the operator's hard "never see through fog" rule.
+        Bool includeLive = TRUE;
+        if (withSeen && (seen == nullptr || strcmp(seen, "clear") != 0))
+            includeLive = FALSE;
 
-        if (targetID >= 0)
+        appendFormat(out, outSize, length,
+            "{\"id\":%d,\"type\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"hp\":%.2f,\"b\":%d,\"k\":\"%s\",\"v\":%d",
+            (int)obj->getID(), typeName, (double)x, (double)y, (double)hp, isBuilding, kind,
+            veterancy);
+
+        if (includeLive)
+            appendFormat(out, outSize, length, ",\"act\":\"%s\"", activity);
+
+        if (includeLive && targetID >= 0)
             appendFormat(out, outSize, length, ",\"tgt\":%d", targetID);
 
         if (withSeen)
@@ -595,6 +609,166 @@ namespace
 
     SnapshotMap  s_prevSnapshot;                  // cleared by init() / player change
     unsigned int s_prevFrame = BRIDGE_NO_FRAME;   // frame of the last snapshot
+
+    // ========================================================================
+    // ESPIONAGE -- spies and counter-intelligence (the stealth layer for /order)
+    // ========================================================================
+    // This whole block is the single source of truth for the espionage balance
+    // and its bounded state. Nothing here touches the engine's own RNG: the
+    // detection roll is a pure integer hash of (tick, searcher, spy id, power,
+    // level), so a sweep is deterministic, testable and cannot desync anything.
+    //
+    // A "spy" is honest engine vocabulary, not a new engine concept: a unit
+    // whose template carries the engine's StealthUpdate module (see
+    // notes/plan-espionage-report.md and the design doc). "Marking" a spy only
+    // records it here and -- for a template that actually has the module --
+    // engages that module via StealthUpdate::receiveGrant (StealthUpdate.h:144)
+    // so the unit is physically stealthed. Detection is a probabilistic tool
+    // over those records, separate from the engine's own StealthDetectorUpdate.
+    enum
+    {
+        BRIDGE_ESPIONAGE_MIN_LEVEL        = 1,
+        BRIDGE_ESPIONAGE_MAX_LEVEL        = 5,
+        BRIDGE_ESPIONAGE_BASE_CHANCE      = 50,	// % at equal level
+        BRIDGE_ESPIONAGE_CHANCE_PER_LEVEL = 15,	// % added per level of searcher edge
+        BRIDGE_ESPIONAGE_MIN_CHANCE       = 5,	// a sweep is never impossible
+        BRIDGE_ESPIONAGE_MAX_CHANCE       = 95,	// ...and never certain
+        BRIDGE_ESPIONAGE_MAX_SPIES        = 64,	// fixed table, bounded
+        BRIDGE_ESPIONAGE_MAX_PLAYERS      = 16,
+        BRIDGE_ESPIONAGE_MISSION_LEN      = 24
+    };
+
+    struct BridgeSpyRecord
+    {
+        Bool     active;
+        Int      owner;                  // player index that owns the spy
+        ObjectID id;                     // live object id, validated on read
+        Int      level;                  // 1..5 stealth level
+        char     mission[BRIDGE_ESPIONAGE_MISSION_LEN];
+        Bool     hasArea;
+        Real     areaX;
+        Real     areaY;
+    };
+
+    BridgeSpyRecord s_bridgeSpies[BRIDGE_ESPIONAGE_MAX_SPIES];
+    int             s_bridgeCounterintel[BRIDGE_ESPIONAGE_MAX_PLAYERS];	// 0 = unset
+    unsigned int    s_espionageFrame = BRIDGE_NO_FRAME;
+
+    // A stealthed object that no detector has revealed is logically invisible
+    // to a non-allied viewer -- the engine's own rule (Object.cpp:1754-1771).
+    // /state and /events consult this so an undetected spy never leaks through
+    // the bridge's bookkeeping. Disguisers stay visible, exactly as the engine
+    // keeps them (KINDOF_DISGUISER short-circuit, Object.cpp:1761).
+    Bool hiddenFromObserver(Object *obj, int observed)
+    {
+        if (obj == nullptr)
+            return FALSE;
+        if (!obj->testStatus(OBJECT_STATUS_STEALTHED) || obj->testStatus(OBJECT_STATUS_DETECTED))
+            return FALSE;
+        if (obj->isKindOf(KINDOF_DISGUISER))
+            return FALSE;
+        if (ThePlayerList == nullptr)
+            return FALSE;
+        Player *viewer = ThePlayerList->getNthPlayer(observed);
+        if (viewer == nullptr || !viewer->isPlayerActive())
+            return FALSE;
+        return (viewer->getRelationship(obj->getTeam()) != ALLIES) ? TRUE : FALSE;
+    }
+
+    // Chance (in percent) that a sweep of power P finds a spy of level L.
+    // 50% at parity; +/- 15 points per level of edge; clamped to 5..95 so it is
+    // never certain and never zero. Curve: gap -4..+4 => 5,5,20,35,50,65,80,95,95
+    // (the -4 and +4 rows clamp from -10 and 110).
+    int espionageChancePct(int powerLevel, int spyLevel)
+    {
+        int gap = powerLevel - spyLevel;
+        int chance = BRIDGE_ESPIONAGE_BASE_CHANCE + gap * BRIDGE_ESPIONAGE_CHANCE_PER_LEVEL;
+        if (chance < BRIDGE_ESPIONAGE_MIN_CHANCE)
+            chance = BRIDGE_ESPIONAGE_MIN_CHANCE;
+        if (chance > BRIDGE_ESPIONAGE_MAX_CHANCE)
+            chance = BRIDGE_ESPIONAGE_MAX_CHANCE;
+        return chance;
+    }
+
+    // Deterministic 32-bit mix (FNV-1a style). Same inputs -> same output, so a
+    // sweep run twice on the same tick, player, spy, power and level agrees with
+    // itself -- this is what makes the tool testable without an engine RNG.
+    unsigned int espionageHash(unsigned int a, unsigned int b, unsigned int c, unsigned int d)
+    {
+        unsigned int h = 2166136261u;
+        h = (h ^ a) * 16777619u;
+        h = (h ^ b) * 16777619u;
+        h = (h ^ c) * 16777619u;
+        h = (h ^ d) * 16777619u;
+        h ^= (h >> 13);
+        h *= 16777619u;
+        h ^= (h >> 11);
+        return h;
+    }
+
+    // Copy a query value keeping only [A-Za-z0-9_-]; every other byte becomes
+    // '_' so a mission string can never break out of its JSON string.
+    void sanitizeToken(const char *query, int queryLength, const char *key, char *dst, int dstSize)
+    {
+        if (dst == nullptr || dstSize <= 0)
+            return;
+        dst[0] = 0;
+        char raw[64];
+        if (!queryGetValue(query, queryLength, key, raw, sizeof(raw)))
+            return;
+        int i;
+        for (i = 0; raw[i] != 0 && i < dstSize - 1; ++i)
+        {
+            char c = raw[i];
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-')
+                dst[i] = c;
+            else
+                dst[i] = '_';
+        }
+        dst[i] = 0;
+    }
+
+    // Clear the espionage tables when a match reloads (the logic frame went
+    // backwards). Stale records would otherwise point at object ids that now
+    // belong to a different match.
+    void espionageResetIfNeeded(unsigned int frame)
+    {
+        if (s_espionageFrame != BRIDGE_NO_FRAME && frame < s_espionageFrame)
+        {
+            int i;
+            for (i = 0; i < BRIDGE_ESPIONAGE_MAX_SPIES; ++i)
+                s_bridgeSpies[i].active = FALSE;
+            for (i = 0; i < BRIDGE_ESPIONAGE_MAX_PLAYERS; ++i)
+                s_bridgeCounterintel[i] = 0;
+        }
+        s_espionageFrame = frame;
+    }
+
+    // Reuse the slot already holding this id, else take the first free slot.
+    // Returns -1 when the table is full (bounded by design).
+    int espionageFindOrAllocSpy(ObjectID id)
+    {
+        int i;
+        int freeSlot = -1;
+        for (i = 0; i < BRIDGE_ESPIONAGE_MAX_SPIES; ++i)
+        {
+            if (s_bridgeSpies[i].active && s_bridgeSpies[i].id == id)
+                return i;
+            if (!s_bridgeSpies[i].active && freeSlot < 0)
+                freeSlot = i;
+        }
+        return freeSlot;
+    }
+
+    // The effective counter-intelligence level for a player (1 when unset).
+    int espionageCounterintelLevel(int playerIndex)
+    {
+        if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS &&
+            s_bridgeCounterintel[playerIndex] >= BRIDGE_ESPIONAGE_MIN_LEVEL)
+            return s_bridgeCounterintel[playerIndex];
+        return BRIDGE_ESPIONAGE_MIN_LEVEL;
+    }
 
     // ---- "ever seen clear" ledger ------------------------------------------
     // The engine's per-object fog status cannot be trusted on its own:
@@ -743,6 +917,56 @@ namespace
             slot = (slot + 1) & mask;
         }
         return FALSE;
+    }
+
+    // ========================================================================
+    // AI CONTROL -- silence / restore a player's built-in skirmish AI
+    // ========================================================================
+    // The engine creates one AIPlayer per computer-controlled player and keeps
+    // it in Player::m_ai, built only by Player::setPlayerType (Player.cpp:738-755)
+    // and torn down by Player::deletePlayerAI (Player.cpp:773-777). m_ai is
+    // private with no public accessor, so presence is inferred honestly: a
+    // skirmish AI is definitely present when isSkirmishAIPlayer() is true;
+    // otherwise a PLAYER_COMPUTER still owns the engine's AI unless the bridge
+    // itself removed it. These tables are reset when a match reloads (the logic
+    // frame runs backwards), exactly like the espionage tables, so a stale
+    // "removed" record never outlives its match.
+    int     s_bridgeAiRemoved[BRIDGE_ESPIONAGE_MAX_PLAYERS];	// 1 = bridge deleted this player's AI
+    int     s_bridgeAiWasSkirmish[BRIDGE_ESPIONAGE_MAX_PLAYERS];	// kind captured at removal (0/1)
+    Bool    s_bridgeAiKnown[BRIDGE_ESPIONAGE_MAX_PLAYERS];		// TRUE once wasSkirmish was recorded
+    unsigned int s_bridgeAiFrame = BRIDGE_NO_FRAME;
+
+    void bridgeAiResetIfNeeded(unsigned int frame)
+    {
+        if (s_bridgeAiFrame != BRIDGE_NO_FRAME && frame < s_bridgeAiFrame)
+        {
+            int i;
+            for (i = 0; i < BRIDGE_ESPIONAGE_MAX_PLAYERS; ++i)
+            {
+                s_bridgeAiRemoved[i] = 0;
+                s_bridgeAiWasSkirmish[i] = 0;
+                s_bridgeAiKnown[i] = FALSE;
+            }
+        }
+        s_bridgeAiFrame = frame;
+    }
+
+    // TRUE when the player still owns a live engine AIPlayer. A skirmish AI is a
+    // definitive yes; a computer player the bridge has not silenced is assumed
+    // to still carry the engine's default AI (it is created along with the
+    // player by setPlayerType). A human player never has one.
+    Bool playerHasAI(Player *p, int playerIndex)
+    {
+        if (p == nullptr)
+            return FALSE;
+        if (p->isSkirmishAIPlayer())
+            return TRUE;
+        if (p->getPlayerType() != PLAYER_COMPUTER)
+            return FALSE;
+        if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS &&
+            s_bridgeAiRemoved[playerIndex])
+            return FALSE;
+        return TRUE;
     }
 }
 
@@ -1193,6 +1417,10 @@ void BridgeServer::refreshCache()
             // No cheating: only CLEAR or FOGGED objects are ever tracked.
             known = (ss == OBJECTSHROUD_CLEAR || ss == OBJECTSHROUD_FOGGED);
         }
+        // ...and a stealthed spy no detector has revealed must not enter the
+        // snapshot at all, or /events would leak its creation and position.
+        if (known && hiddenFromObserver(obj, observed))
+            known = FALSE;
 
         if (known)
         {
@@ -1550,6 +1778,16 @@ void BridgeServer::buildStateJson(char *out, int outSize)
         Bool isOwn = (owner != nullptr && owner->getPlayerIndex() == observed);
         if (!isOwn)
         {
+            // No cheating, stealth edition: a stealthed object that no detector
+            // has revealed is logically invisible to this viewer even when its
+            // cell is clear, so skip it before the shroud test can emit it as
+            // "seen":"clear". This is the engine's own rule (Object.cpp:1754).
+            if (hiddenFromObserver(obj, observed))
+            {
+                obj = next;
+                continue;
+            }
+
             ObjectShroudStatus ss = obj->getShroudedStatus(observed);
 
             // No cheating: SHROUDED is never emitted, and FOGGED is emitted only
@@ -1716,6 +1954,95 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
     if (!queryGetValue(query, queryLength, "k", kindValue, sizeof(kindValue)))
     {
         snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad order\"}");
+        return;
+    }
+
+    // ---- AI control: silence / restore a player's built-in skirmish AI ----
+    // These act on the player's owned AIPlayer directly (Player.cpp:738/773);
+    // they carry no command list and no unit ids. The bridge records what it did
+    // so a repeated request answers honestly instead of claiming a second
+    // removal. The engine creates m_ai only for PLAYER_COMPUTER, so silencing it
+    // does not touch teams, scripts, superweapons or base defence (none of those
+    // live inside AIPlayer -- notes/ai-capabilities.md section 12).
+    bridgeAiResetIfNeeded(TheGameLogic->getFrame());
+
+    if (strcmp(kindValue, "noai") == 0)
+    {
+        if (playerHasAI(player, playerIndex))
+        {
+            // Capture the kind before deleting it, so k=ai can rebuild the same
+            // one through setPlayerType (Player.cpp:745-753).
+            if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS)
+            {
+                s_bridgeAiWasSkirmish[playerIndex] = player->isSkirmishAIPlayer() ? 1 : 0;
+                s_bridgeAiKnown[playerIndex] = TRUE;
+            }
+
+            player->deletePlayerAI();	// deleteInstance(m_ai); m_ai = nullptr; -- Player.cpp:773-777
+            if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS)
+                s_bridgeAiRemoved[playerIndex] = 1;
+
+            snprintf(out, outSize, "{\"ok\":true,\"player\":%d,\"ai\":\"removed\"}", playerIndex);
+        }
+        else
+        {
+            // Nothing to remove: a human player, or the bridge already silenced it.
+            snprintf(out, outSize, "{\"ok\":true,\"player\":%d,\"ai\":\"none\"}", playerIndex);
+        }
+        return;
+    }
+
+    if (strcmp(kindValue, "ai") == 0)
+    {
+        // The optional difficulty is validated but the engine exposes no public
+        // per-player setter for an existing AI: AIPlayer::setAIDifficulty is
+        // public (AIPlayer.h:192) yet Player::m_ai is private with no public
+        // accessor, and Player::setPlayerType takes no difficulty. So the AI is
+        // rebuilt at the engine default -- TheScriptEngine's global difficulty
+        // (AIPlayer.cpp:99 sets m_difficulty that way) -- and the reply says so
+        // rather than pretending a requested level was applied.
+        if (queryGetValue(query, queryLength, "difficulty", value, sizeof(value)))
+        {
+            if (value[0] != 0 &&
+                strcmp(value, "easy") != 0 && strcmp(value, "normal") != 0 &&
+                strcmp(value, "hard") != 0 && strcmp(value, "brutal") != 0)
+            {
+                snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad difficulty\"}");
+                return;
+            }
+        }
+
+        if (playerHasAI(player, playerIndex))
+        {
+            // Already has an engine AI; leave it untouched (idempotent) and say so.
+            snprintf(out, outSize,
+                "{\"ok\":true,\"player\":%d,\"ai\":\"present\",\"difficulty\":\"engine-default\"}",
+                playerIndex);
+            return;
+        }
+
+        // Rebuild it. Use the recorded kind when the bridge removed it before;
+        // otherwise (a human slot handed to the computer) default to a skirmish
+        // AI, which is the kind skirmish matches use and which also skips
+        // setPlayerType's TheAI dereference on its non-skirmish branch
+        // (Player.cpp:747).
+        Bool skirmish = TRUE;
+        if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS &&
+            s_bridgeAiKnown[playerIndex])
+            skirmish = s_bridgeAiWasSkirmish[playerIndex] ? TRUE : FALSE;
+
+        player->setPlayerType(PLAYER_COMPUTER, skirmish);
+
+        if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS)
+        {
+            s_bridgeAiRemoved[playerIndex] = 0;
+            s_bridgeAiWasSkirmish[playerIndex] = skirmish ? 1 : 0;
+            s_bridgeAiKnown[playerIndex] = TRUE;
+        }
+
+        snprintf(out, outSize,
+            "{\"ok\":true,\"player\":%d,\"ai\":\"created\",\"difficulty\":\"engine-default\"}",
+            playerIndex);
         return;
     }
 
@@ -2094,6 +2421,292 @@ void BridgeServer::handleOrder(const char *query, int queryLength, char *out, in
         obj->setPosition(&pos);
 
         snprintf(out, outSize, "{\"ok\":true,\"id\":%d}", (int)obj->getID());
+        return;
+    }
+
+    // ---- espionage: spies and counter-intelligence -----------------------
+    // Four kinds share the block above the command-message orders because none
+    // of them builds a command list: spy/spies/counterintel are bookkeeping,
+    // and detect is a deterministic probability roll over that bookkeeping.
+    espionageResetIfNeeded(TheGameLogic->getFrame());
+
+    if (strcmp(kindValue, "spy") == 0)
+    {
+        // Mark exactly one owned unit as a spy with a mission, a level and an
+        // optional operating area. "Marking" = record it here and, when the
+        // template really carries the engine's StealthUpdate module, engage
+        // that module so the unit is physically stealthed (StealthUpdate.h:144).
+        if (acceptedCount != 1)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"spy needs one spy id\"}");
+            return;
+        }
+
+        Int spyLevel = BRIDGE_ESPIONAGE_MIN_LEVEL;
+        if (queryGetValue(query, queryLength, "level", value, sizeof(value)))
+        {
+            long levelRaw = 0;
+            if (!parseLongValue(value, levelRaw) ||
+                levelRaw < BRIDGE_ESPIONAGE_MIN_LEVEL || levelRaw > BRIDGE_ESPIONAGE_MAX_LEVEL)
+            {
+                snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad level\"}");
+                return;
+            }
+            spyLevel = (Int)levelRaw;
+        }
+
+        char mission[BRIDGE_ESPIONAGE_MISSION_LEN];
+        sanitizeToken(query, queryLength, "mission", mission, sizeof(mission));
+        if (mission[0] == 0)
+        {
+            // Default mission: a scout, the one role every stealth template can
+            // already perform with a plain move order.
+            strcpy(mission, "scout");
+        }
+
+        Real areaX = 0.0f;
+        Real areaY = 0.0f;
+        Bool haveArea = FALSE;
+        if (queryGetValue(query, queryLength, "x", value, sizeof(value)) && parseRealValue(value, areaX) &&
+            queryGetValue(query, queryLength, "y", value, sizeof(value)) && parseRealValue(value, areaY))
+        {
+            haveArea = TRUE;
+        }
+
+        Object *spyObj = TheGameLogic->findObjectByID(accepted[0]);
+        if (spyObj == nullptr)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"no unit\"}");
+            return;
+        }
+
+        // Turn on the engine's real stealth when the template has it. Units
+        // without a StealthUpdate module are recorded but stay visible; the
+        // reply says so plainly with stealthed:false.
+        Bool stealthed = FALSE;
+        StealthUpdate *stealth = spyObj->getStealth();
+        if (stealth != nullptr)
+        {
+            if (!spyObj->testStatus(OBJECT_STATUS_STEALTHED))
+                stealth->receiveGrant(TRUE, 0);
+            stealthed = spyObj->testStatus(OBJECT_STATUS_STEALTHED) ? TRUE : FALSE;
+        }
+
+        int slot = espionageFindOrAllocSpy(accepted[0]);
+        if (slot < 0)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"spy table full\"}");
+            return;
+        }
+
+        BridgeSpyRecord &rec = s_bridgeSpies[slot];
+        rec.active = TRUE;
+        rec.owner = playerIndex;
+        rec.id = accepted[0];
+        rec.level = spyLevel;
+        strncpy(rec.mission, mission, sizeof(rec.mission) - 1);
+        rec.mission[sizeof(rec.mission) - 1] = 0;
+        rec.hasArea = haveArea;
+        rec.areaX = areaX;
+        rec.areaY = areaY;
+
+        snprintf(out, outSize,
+            "{\"ok\":true,\"spy\":%d,\"mission\":\"%s\",\"level\":%d,\"stealthed\":%s,\"hasArea\":%s}",
+            (int)accepted[0], rec.mission, spyLevel,
+            stealthed ? "true" : "false", haveArea ? "true" : "false");
+        return;
+    }
+
+    if (strcmp(kindValue, "spies") == 0)
+    {
+        // List this player's live spies with their engine detection state.
+        // "detected" is the engine's own OBJECT_STATUS_DETECTED bit, which a
+        // StealthDetectorUpdate sets on the object when it is in range
+        // (StealthDetectorUpdate.cpp:308); it is the honest "an enemy sees me".
+        int length = 0;
+        int emitted = 0;
+        appendFormat(out, outSize, length, "{\"ok\":true,\"player\":%d,\"spies\":[", playerIndex);
+
+        int i;
+        for (i = 0; i < BRIDGE_ESPIONAGE_MAX_SPIES; ++i)
+        {
+            BridgeSpyRecord &rec = s_bridgeSpies[i];
+            if (!rec.active)
+                continue;
+
+            Object *spyObj = TheGameLogic->findObjectByID(rec.id);
+            if (spyObj == nullptr || spyObj->getControllingPlayer() != player)
+            {
+                rec.active = FALSE;	// dead, removed, or no longer this player's
+                continue;
+            }
+
+            const Coord3D *pos = spyObj->getPosition();
+            Real sx = (pos != nullptr) ? pos->x : 0.0f;
+            Real sy = (pos != nullptr) ? pos->y : 0.0f;
+
+            char typeName[48];
+            const ThingTemplate *tpl = spyObj->getTemplate();
+            sanitizeName((tpl != nullptr) ? tpl->getName().str() : "", typeName, (int)sizeof(typeName));
+
+            Bool detected = spyObj->testStatus(OBJECT_STATUS_DETECTED) ? TRUE : FALSE;
+
+            appendFormat(out, outSize, length,
+                "%s{\"id\":%d,\"type\":\"%s\",\"mission\":\"%s\",\"level\":%d,\"x\":%.2f,\"y\":%.2f,\"detected\":%s",
+                (emitted > 0) ? "," : "", (int)rec.id, typeName, rec.mission, rec.level,
+                (double)sx, (double)sy, detected ? "true" : "false");
+            if (rec.hasArea)
+                appendFormat(out, outSize, length, ",\"ax\":%.2f,\"ay\":%.2f",
+                    (double)rec.areaX, (double)rec.areaY);
+            appendFormat(out, outSize, length, "}");
+            ++emitted;
+        }
+
+        appendFormat(out, outSize, length, "],\"count\":%d}", emitted);
+        return;
+    }
+
+    if (strcmp(kindValue, "detect") == 0)
+    {
+        // The detection tool: a probabilistic sweep. The roll is a pure hash of
+        // (tick, searcher, spy id, power, level) -- never the engine RNG -- so
+        // it is deterministic per tick and testable, and cannot desync a match.
+        Real centerX = 0;
+        Real centerY = 0;
+        Real sweepRadius = 0;
+        if (!queryGetValue(query, queryLength, "x", value, sizeof(value)) || !parseRealValue(value, centerX) ||
+            !queryGetValue(query, queryLength, "y", value, sizeof(value)) || !parseRealValue(value, centerY))
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad coords\"}");
+            return;
+        }
+        if (!queryGetValue(query, queryLength, "r", value, sizeof(value)) ||
+            !parseRealValue(value, sweepRadius) || sweepRadius < 0.0f)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad radius\"}");
+            return;
+        }
+
+        // Power defaults to the player's counter-intelligence level (1 if unset).
+        int power = espionageCounterintelLevel(playerIndex);
+        if (queryGetValue(query, queryLength, "power", value, sizeof(value)))
+        {
+            long powerRaw = 0;
+            if (!parseLongValue(value, powerRaw) ||
+                powerRaw < BRIDGE_ESPIONAGE_MIN_LEVEL || powerRaw > BRIDGE_ESPIONAGE_MAX_LEVEL)
+            {
+                snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad power\"}");
+                return;
+            }
+            power = (Int)powerRaw;
+        }
+
+        // Default is strict: a sweep reveals only the spies it actually found.
+        // Listing every candidate (with found:false) exposes the id and type of
+        // spies that were NOT found, which leaks "an enemy spy is near". Pass
+        // strict=0 to get that verbose listing back, for debugging only.
+        Bool verbose = FALSE;
+        if (queryGetValue(query, queryLength, "strict", value, sizeof(value)))
+        {
+            long strictRaw = 1;
+            if (!parseLongValue(value, strictRaw))
+            {
+                snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad strict\"}");
+                return;
+            }
+            verbose = (strictRaw == 0) ? TRUE : FALSE;
+        }
+
+        const unsigned int tick = TheGameLogic->getFrame();
+        const Real radiusSq = sweepRadius * sweepRadius;
+
+        int length = 0;
+        int searched = 0;
+        int foundCount = 0;
+        int emitted = 0;
+        appendFormat(out, outSize, length,
+            "{\"ok\":true,\"x\":%.2f,\"y\":%.2f,\"r\":%.2f,\"power\":%d,\"verbose\":%s,\"spies\":[",
+            (double)centerX, (double)centerY, (double)sweepRadius, power,
+            verbose ? "true" : "false");
+
+        int i;
+        for (i = 0; i < BRIDGE_ESPIONAGE_MAX_SPIES; ++i)
+        {
+            BridgeSpyRecord &rec = s_bridgeSpies[i];
+            if (!rec.active || rec.owner == playerIndex)
+                continue;	// only look for enemy spies
+
+            Object *spyObj = TheGameLogic->findObjectByID(rec.id);
+            if (spyObj == nullptr || spyObj->getControllingPlayer() == nullptr ||
+                spyObj->getControllingPlayer()->getPlayerIndex() != rec.owner)
+            {
+                rec.active = FALSE;	// stale record, drop it
+                continue;
+            }
+
+            // Only spies inside the swept radius are candidates at all.
+            const Coord3D *pos = spyObj->getPosition();
+            if (pos == nullptr)
+                continue;
+            Real ddx = pos->x - centerX;
+            Real ddy = pos->y - centerY;
+            if (ddx * ddx + ddy * ddy > radiusSq)
+                continue;
+
+            ++searched;
+
+            char typeName[48];
+            const ThingTemplate *tpl = spyObj->getTemplate();
+            sanitizeName((tpl != nullptr) ? tpl->getName().str() : "", typeName, (int)sizeof(typeName));
+
+            int chance = espionageChancePct(power, rec.level);
+            unsigned int mixed = (unsigned int)(power * 16 + rec.level);
+            unsigned int roll = espionageHash(tick, (unsigned int)playerIndex, (unsigned int)rec.id, mixed) % 100u;
+            Bool found = ((int)roll < chance) ? TRUE : FALSE;
+
+            if (found)
+                ++foundCount;
+
+            // Strict (the default) emits a found spy only. The verbose listing a
+            // caller asks for with strict=0 also emits the candidates that were
+            // NOT found, purely for debugging.
+            if (verbose || found)
+            {
+                appendFormat(out, outSize, length, "%s{\"id\":%d,\"type\":\"%s\",\"found\":%s",
+                    (emitted > 0) ? "," : "", (int)rec.id, typeName, found ? "true" : "false");
+
+                if (found)
+                {
+                    // Position is only revealed for a spy the sweep actually found.
+                    appendFormat(out, outSize, length, ",\"x\":%.2f,\"y\":%.2f", (double)pos->x, (double)pos->y);
+                }
+                appendFormat(out, outSize, length, "}");
+                ++emitted;
+            }
+        }
+
+        appendFormat(out, outSize, length, "],\"searched\":%d,\"found\":%d}", searched, foundCount);
+        return;
+    }
+
+    if (strcmp(kindValue, "counterintel") == 0)
+    {
+        // Set the player's counter-intelligence level; it becomes the default
+        // power of that player's k=detect sweeps.
+        long levelRaw = 0;
+        if (!queryGetValue(query, queryLength, "level", value, sizeof(value)) ||
+            !parseLongValue(value, levelRaw) ||
+            levelRaw < BRIDGE_ESPIONAGE_MIN_LEVEL || levelRaw > BRIDGE_ESPIONAGE_MAX_LEVEL)
+        {
+            snprintf(out, outSize, "{\"ok\":false,\"error\":\"bad level\"}");
+            return;
+        }
+
+        if (playerIndex >= 0 && playerIndex < BRIDGE_ESPIONAGE_MAX_PLAYERS)
+            s_bridgeCounterintel[playerIndex] = (int)levelRaw;
+
+        snprintf(out, outSize, "{\"ok\":true,\"player\":%d,\"level\":%d}",
+            playerIndex, (int)levelRaw);
         return;
     }
 

@@ -77,7 +77,16 @@ static Bool scrollDir[4] = { false, false, false, false };
 constexpr const Real SCROLL_MULTIPLIER = 2.0f;
 constexpr const Real SCROLL_AMT = 100.0f * SCROLL_MULTIPLIER;
 
-static const Int edgeScrollSize = 3;
+// TheSuperHackers @tweak Screen edge scrolling usability.
+//
+// The original 3 pixel band is very hard to hit with the in-game cursor, so the
+// band is widened to 6 pixels (still well under 1% of a 1080p screen) to make
+// edge scrolling reachable without triggering while clicking near the edge.
+static const Int EDGE_SCROLL_BAND_PX = 6;
+// Scroll speed for edge scrolling, relative to keyboard scrolling. 1.0 means the
+// edge scrolls at the same speed as the arrow keys, which is also scaled by the
+// user's Scroll Factor (GlobalData::m_keyboardScrollFactor).
+constexpr const Real EDGE_SCROLL_SPEED_SCALE = 1.0f;
 
 static Mouse::MouseCursor prevCursor = Mouse::ARROW;
 
@@ -348,14 +357,14 @@ GameMessageDisposition LookAtTranslator::translateGameMessage(const GameMessage 
 			{
 				if (m_isScrolling)
 				{
-					if ( m_scrollType == SCROLL_SCREENEDGE && (m_currentPos.x >= edgeScrollSize && m_currentPos.y >= edgeScrollSize && m_currentPos.y < height-edgeScrollSize && m_currentPos.x < width-edgeScrollSize) )
+					if ( m_scrollType == SCROLL_SCREENEDGE && (m_currentPos.x >= EDGE_SCROLL_BAND_PX && m_currentPos.y >= EDGE_SCROLL_BAND_PX && m_currentPos.y < height-EDGE_SCROLL_BAND_PX && m_currentPos.x < width-EDGE_SCROLL_BAND_PX) )
 					{
 						stopScrolling();
 					}
 				}
 				else
 				{
-					if ( m_currentPos.x < edgeScrollSize || m_currentPos.y < edgeScrollSize || m_currentPos.y >= height-edgeScrollSize || m_currentPos.x >= width-edgeScrollSize )
+					if ( m_currentPos.x < EDGE_SCROLL_BAND_PX || m_currentPos.y < EDGE_SCROLL_BAND_PX || m_currentPos.y >= height-EDGE_SCROLL_BAND_PX || m_currentPos.x >= width-EDGE_SCROLL_BAND_PX )
 					{
 						setScrolling(SCROLL_SCREENEDGE);
 					}
@@ -507,21 +516,21 @@ GameMessageDisposition LookAtTranslator::translateGameMessage(const GameMessage 
 					{
 						UnsignedInt height = TheDisplay->getHeight();
 						UnsignedInt width  = TheDisplay->getWidth();
-						if (m_currentPos.y < edgeScrollSize)
+						if (m_currentPos.y < EDGE_SCROLL_BAND_PX)
 						{
-							offset.y -= TheGlobalData->m_verticalScrollSpeedFactor * fpsRatio * SCROLL_AMT * TheGlobalData->m_keyboardScrollFactor;
+							offset.y -= TheGlobalData->m_verticalScrollSpeedFactor * fpsRatio * SCROLL_AMT * EDGE_SCROLL_SPEED_SCALE * TheGlobalData->m_keyboardScrollFactor;
 						}
-						if (m_currentPos.y >= height-edgeScrollSize)
+						if (m_currentPos.y >= height-EDGE_SCROLL_BAND_PX)
 						{
-							offset.y += TheGlobalData->m_verticalScrollSpeedFactor * fpsRatio * SCROLL_AMT * TheGlobalData->m_keyboardScrollFactor;
+							offset.y += TheGlobalData->m_verticalScrollSpeedFactor * fpsRatio * SCROLL_AMT * EDGE_SCROLL_SPEED_SCALE * TheGlobalData->m_keyboardScrollFactor;
 						}
-						if (m_currentPos.x < edgeScrollSize)
+						if (m_currentPos.x < EDGE_SCROLL_BAND_PX)
 						{
-							offset.x -= TheGlobalData->m_horizontalScrollSpeedFactor * fpsRatio * SCROLL_AMT * TheGlobalData->m_keyboardScrollFactor;
+							offset.x -= TheGlobalData->m_horizontalScrollSpeedFactor * fpsRatio * SCROLL_AMT * EDGE_SCROLL_SPEED_SCALE * TheGlobalData->m_keyboardScrollFactor;
 						}
-						if (m_currentPos.x >= width-edgeScrollSize)
+						if (m_currentPos.x >= width-EDGE_SCROLL_BAND_PX)
 						{
-							offset.x += TheGlobalData->m_horizontalScrollSpeedFactor * fpsRatio * SCROLL_AMT * TheGlobalData->m_keyboardScrollFactor;
+							offset.x += TheGlobalData->m_horizontalScrollSpeedFactor * fpsRatio * SCROLL_AMT * EDGE_SCROLL_SPEED_SCALE * TheGlobalData->m_keyboardScrollFactor;
 						}
 					}
 					break;
