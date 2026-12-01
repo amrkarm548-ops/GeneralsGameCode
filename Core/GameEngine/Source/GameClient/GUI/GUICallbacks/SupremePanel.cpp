@@ -90,6 +90,19 @@ static void createPanel()
 		GadgetListBoxReset(s_listBox);
 	}
 
+	// A .wnd TEXT value is a *string-table label*, not a literal: "Supreme
+	// Commander" and "Close" are not in generals.str, so the panel rendered
+	// "MISSING: 'Supreme Commander'". Setting the text through winSetText
+	// stores the UnicodeString directly and skips the label lookup.
+	if (GameWindow *title = TheWindowManager->winGetWindowFromId(s_panel, NAMEKEY("SupremePanel.wnd:StaticTextTitle")))
+	{
+		title->winSetText(UnicodeString(L"Supreme Commander"));
+	}
+	if (GameWindow *close = TheWindowManager->winGetWindowFromId(s_panel, NAMEKEY("SupremePanel.wnd:ButtonClose")))
+	{
+		close->winSetText(UnicodeString(L"Close"));
+	}
+
 	// Start hidden; SupremePanelShow() reveals it immediately afterwards.
 	s_panel->winHide(TRUE);
 	s_panel->winEnable(FALSE);
