@@ -37,14 +37,14 @@ include(cmake/config-vcpkg.cmake)
 # Top level project, doesn't really affect anything.
 project(genzh LANGUAGES C CXX)
 
-# Generals Minds: re-enable the surrender / POW / prison / propaganda systems.
-# The engine ships full implementations of PrisonBehavior, PrisonDockUpdate,
-# POWTruckBehavior, POWTruckAIUpdate and PropagandaCenterBehavior, but every
-# one of them is wrapped in "#ifdef ALLOW_SURRENDER" and the macro is defined
-# nowhere in this tree, so the code is excluded from the build. Defining it here
-# (a build flag only -- no source file is touched) brings those systems back.
-# Remove this line to get the stock behaviour back.
-add_compile_definitions(ALLOW_SURRENDER)
+# Generals Minds: ALLOW_SURRENDER must stay OFF.
+# Turning it on was tried and reverted on 2026-12-01: AIUpdateInterface::update()
+# calls doSurrenderUpdateStuff() on every AI tick, and that function's very first
+# statement is RELEASE_CRASH("Read the comment in doSurrenderUpdateStuff") -- the
+# whole body is commented out. The engine authors abandoned the feature. Enabling
+# the macro therefore crashes the game the moment the first AI unit updates
+# (proved by ReleaseCrashInfoPrev.txt). The surrender/slavery system is built on
+# our own bridge + behaviour code instead, which needs no engine macro.
 
 # This file handles extra settings wanted/needed for different compilers.
 include(cmake/compilers.cmake)
