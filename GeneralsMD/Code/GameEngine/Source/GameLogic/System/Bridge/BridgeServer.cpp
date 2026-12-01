@@ -330,6 +330,42 @@ namespace
         return health / maxHealth;
     }
 
+    // ---- narrow ASCII copies for JSON --------------------------------------
+    // Player display names and general names are UnicodeString while the bridge
+    // speaks ASCII. Anything outside printable ASCII becomes '?', and the two
+    // characters that would break a JSON string are neutralised.
+    void narrowAscii(const UnicodeString &src, char *dst, int dstSize)
+    {
+        if (dst == nullptr || dstSize <= 0)
+            return;
+        int at = 0;
+        const WideChar *s = src.str();
+        for (int i = 0; s != nullptr && s[i] != 0 && at < dstSize - 1; ++i)
+        {
+            unsigned int c = (unsigned int)s[i];
+            if (c == '"' || c == '\\')
+                c = '\'';
+            dst[at++] = (c >= 32 && c < 127) ? (char)c : '?';
+        }
+        dst[at] = 0;
+    }
+
+    void narrowAscii(const AsciiString &src, char *dst, int dstSize)
+    {
+        if (dst == nullptr || dstSize <= 0)
+            return;
+        int at = 0;
+        const char *s = src.str();
+        while (s != nullptr && *s != 0 && at < dstSize - 1)
+        {
+            unsigned int c = (unsigned char)*s++;
+            if (c == '"' || c == '\\')
+                c = '\'';
+            dst[at++] = (c >= 32 && c < 127) ? (char)c : '?';
+        }
+        dst[at] = 0;
+    }
+
     // ---- unit activity ------------------------------------------------------
     // A short, stable category for an AI state (AIStateMachine.h:58). It returns
     // nullptr for any state we are not willing to categorise, so the caller
@@ -1647,7 +1683,10 @@ void BridgeServer::buildStateJson(char *out, int outSize)
         TheGameLogic->isGamePaused() ? "true" : "false",
         (unsigned int)TheGameLogic->getObjectCount());
 
-    // The players array keeps the shape it always had (i + money).
+    // The players array keeps the shape it always had (i + money) and gains
+    // name/side/general, so an operator can tell which in-game player a row
+    // belongs to. The engine keeps these as UnicodeString; the bridge speaks
+    // ASCII, so anything outside it is replaced rather than dropped.
     Int i;
     for (i = 0; i < playerCount; ++i)
     {
@@ -1656,8 +1695,20 @@ void BridgeServer::buildStateJson(char *out, int outSize)
         if (player != nullptr && player->getMoney() != nullptr)
             money = player->getMoney()->countMoney();
 
-        appendFormat(out, outSize, length, "%s{\"i\":%d,\"money\":%u}",
-            (i > 0) ? "," : "", (int)i, (unsigned int)money);
+        char nameBuf[64] = "";
+        char generalBuf[64] = "";
+        char sideBuf[32] = "";
+        if (player != nullptr)
+        {
+            narrowAscii(player->getPlayerDisplayName(), nameBuf, sizeof(nameBuf));
+            narrowAscii(player->getGeneralName(), generalBuf, sizeof(generalBuf));
+            narrowAscii(player->getSide(), sideBuf, sizeof(sideBuf));
+        }
+
+        appendFormat(out, outSize, length,
+            "%s{\"i\":%d,\"money\":%u,\"name\":\"%s\",\"general\":\"%s\",\"side\":\"%s\"}",
+            (i > 0) ? "," : "", (int)i, (unsigned int)money,
+            nameBuf, generalBuf, sideBuf);
     }
 
     appendFormat(out, outSize, length, "]");
